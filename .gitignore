@@ -1,0 +1,13 @@
+# Build output (только в корне, иначе /ghheatmapd съест папку cmd/ghheatmapd)
+dist/
+/ghheatmapd
+/ghheatmapd.exe
+/ghheatmapd.exe~
+
+# Runtime data
+*.db
+*.db-shm
+*.db-wal
+
+# Secrets
+.env
