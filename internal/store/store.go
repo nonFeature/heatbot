@@ -22,11 +22,11 @@ const (
 	StatePending  = "pending"
 	StateVerified = "verified"
 	StateWakatime = "wakatime" // только WakaTime, без GitHub
+	StatePrefs    = "prefs"    // только настройки кастомизации, без привязок
 )
 
 var (
 	ErrNotFound      = errors.New("not found")
-	ErrLoginTaken    = errors.New("login already bound")
 	ErrPepperMissing = errors.New("db pepper is required")
 )
 
@@ -36,6 +36,7 @@ type User struct {
 	TGID         int64
 	Login        string
 	WakatimeID   string
+	Prefs        string
 	State        string
 	DeviceCode   string
 	UserCode     string
@@ -109,6 +110,16 @@ func (s *Store) loginHMAC(login string) []byte {
 	return mac.Sum(nil)
 }
 
+func (s *Store) wakatimeHMAC(uuid string) []byte {
+	norm := strings.ToLower(strings.TrimSpace(uuid))
+	if norm == "" {
+		return []byte{}
+	}
+	mac := hmac.New(sha256.New, s.indexKey[:])
+	_, _ = mac.Write([]byte("wk:" + norm))
+	return mac.Sum(nil)
+}
+
 func (s *Store) recordKey(tgID int64) []byte {
 	b := tgBytes(tgID)
 	mac := hmac.New(sha256.New, s.encKey[:])
@@ -174,7 +185,7 @@ func (s *Store) migrate() error {
 	if err := s.createEncryptedSchema(); err != nil {
 		return err
 	}
-	return s.ensureWakatimeColumn()
+	return s.ensureExtraColumns()
 }
 
 func (s *Store) createEncryptedSchema() error {
@@ -196,16 +207,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS users_login_hmac_unique ON users(login_hmac) W
 	return err
 }
 
-// ensureWakatimeColumn добавляет колонку wakatime_enc и в старые, и в новые базы.
-func (s *Store) ensureWakatimeColumn() error {
+// ensureExtraColumns добавляет колонки wakatime_enc, wakatime_hmac, prefs_enc
+// и уникальный индекс по wakatime_hmac в старые и новые базы.
+func (s *Store) ensureExtraColumns() error {
 	cols, err := s.tableColumns("users")
 	if err != nil {
 		return err
 	}
-	if cols["wakatime_enc"] {
-		return nil
+	for _, col := range []string{"wakatime_enc", "wakatime_hmac", "prefs_enc"} {
+		if !cols[col] {
+			if _, err := s.db.Exec(fmt.Sprintf(`ALTER TABLE users ADD COLUMN %s BLOB NOT NULL DEFAULT x''`, col)); err != nil {
+				return err
+			}
+		}
 	}
-	_, err = s.db.Exec(`ALTER TABLE users ADD COLUMN wakatime_enc BLOB NOT NULL DEFAULT x''`)
+	_, err = s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS users_wakatime_hmac_unique ON users(wakatime_hmac) WHERE length(wakatime_hmac) > 0`)
 	return err
 }
 
@@ -341,12 +357,12 @@ func (s *Store) migratePlaintextToEncrypted() error {
 // Get — запись по Telegram ID.
 func (s *Store) Get(tgID int64) (User, error) {
 	var u User
-	var loginEnc, devEnc, ucEnc, wkEnc []byte
+	var loginEnc, devEnc, ucEnc, wkEnc, wkHMAC, prefsEnc []byte
 	err := s.db.QueryRow(
-		`SELECT login_enc, state, device_enc, user_code_enc, verify_uri, poll_interval, next_poll, code_expires, verified_at, wakatime_enc
+		`SELECT login_enc, state, device_enc, user_code_enc, verify_uri, poll_interval, next_poll, code_expires, verified_at, wakatime_enc, wakatime_hmac, prefs_enc
 		 FROM users WHERE tg_hmac = ?`,
 		s.tgHMAC(tgID),
-	).Scan(&loginEnc, &u.State, &devEnc, &ucEnc, &u.VerifyURI, &u.PollInterval, &u.NextPoll, &u.CodeExpiry, &u.VerifiedAt, &wkEnc)
+	).Scan(&loginEnc, &u.State, &devEnc, &ucEnc, &u.VerifyURI, &u.PollInterval, &u.NextPoll, &u.CodeExpiry, &u.VerifiedAt, &wkEnc, &wkHMAC, &prefsEnc)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrNotFound
 	}
@@ -366,7 +382,54 @@ func (s *Store) Get(tgID int64) (User, error) {
 	if u.WakatimeID, err = s.open(tgID, wkEnc); err != nil {
 		return User{}, err
 	}
+	if u.Prefs, err = s.open(tgID, prefsEnc); err != nil {
+		return User{}, err
+	}
+	if u.WakatimeID != "" && len(wkHMAC) == 0 {
+		if err := s.backfillWakatimeHMAC(tgID, &u); err != nil {
+			return User{}, err
+		}
+	}
 	return u, nil
+}
+
+// backfillWakatimeHMAC заполняет wakatime_hmac для старых записей при первом чтении по tgID
+// (внутри migrate() сделать это нельзя, т.к. wakatime_enc зашифрован ключом от tgID).
+// Если UUID уже перенесли на другой TG-аккаунт, снимает устаревшую привязку.
+func (s *Store) backfillWakatimeHMAC(tgID int64, u *User) error {
+	tgKey := s.tgHMAC(tgID)
+	wkKey := s.wakatimeHMAC(u.WakatimeID)
+	_, err := s.db.Exec(
+		`UPDATE users SET wakatime_hmac = ? WHERE tg_hmac = ? AND length(wakatime_hmac) = 0`,
+		wkKey, tgKey,
+	)
+	if err == nil {
+		return nil
+	}
+	if !strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		return err
+	}
+
+	tx, txErr := s.db.Begin()
+	if txErr != nil {
+		return txErr
+	}
+	defer tx.Rollback()
+	if _, txErr := unlinkWakatimeTx(tx, tgKey); txErr != nil {
+		return txErr
+	}
+	if txErr := tx.Commit(); txErr != nil {
+		return txErr
+	}
+	u.WakatimeID = ""
+	if u.State == StateWakatime {
+		if u.Prefs != "" {
+			u.State = StatePrefs
+			return nil
+		}
+		return ErrNotFound
+	}
+	return nil
 }
 
 // StartPending записывает заявку с кодом device flow в шифрованном виде.
@@ -400,7 +463,8 @@ func (s *Store) SetPoll(tgID, interval, nextPoll int64) {
 }
 
 // Activate переводит заявку в verified атомарно в транзакции.
-// WakaTime UUID не трогается.
+// Если логин уже привязан к другому TG-аккаунту (например, удалённому),
+// переносит привязку на нового владельца, не трогая чужой WakaTime UUID.
 func (s *Store) Activate(tgID int64, login string) error {
 	tgKey := s.tgHMAC(tgID)
 	loginKey := s.loginHMAC(login)
@@ -418,12 +482,22 @@ func (s *Store) Activate(tgID int64, login string) error {
 	}
 	defer tx.Rollback()
 
+	var exists int
+	err = tx.QueryRow(`SELECT 1 FROM users WHERE tg_hmac = ?`, tgKey).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+
 	var otherHMAC []byte
 	err = tx.QueryRow(`SELECT tg_hmac FROM users WHERE login_hmac = ?`, loginKey).Scan(&otherHMAC)
 	if err == nil && !bytes.Equal(otherHMAC, tgKey) {
-		return ErrLoginTaken
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		if _, err := unlinkGitHubTx(tx, otherHMAC, false); err != nil {
+			return err
+		}
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 
@@ -434,9 +508,6 @@ func (s *Store) Activate(tgID int64, login string) error {
 		loginKey, loginEnc, StateVerified, time.Now().Unix(), tgKey,
 	)
 	if err != nil {
-		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
-			return ErrLoginTaken
-		}
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
@@ -447,21 +518,126 @@ func (s *Store) Activate(tgID int64, login string) error {
 
 // SetWakatime сохраняет WakaTime UUID. Если строки ещё нет, создаёт её
 // в состоянии StateWakatime. Если есть (pending/verified), state не меняется.
+// Если этот UUID уже был привязан к другому TG-аккаунту (например, удалённому),
+// переносит привязку на нового владельца, не затрагивая чужой GitHub.
 func (s *Store) SetWakatime(tgID int64, uuid string) error {
+	tgKey := s.tgHMAC(tgID)
+	wkKey := s.wakatimeHMAC(uuid)
+	if len(wkKey) == 0 {
+		return errors.New("empty wakatime id")
+	}
 	enc, err := s.seal(tgID, uuid)
 	if err != nil {
 		return err
 	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var otherHMAC []byte
+	err = tx.QueryRow(`SELECT tg_hmac FROM users WHERE wakatime_hmac = ?`, wkKey).Scan(&otherHMAC)
+	if err == nil && !bytes.Equal(otherHMAC, tgKey) {
+		if _, err := unlinkWakatimeTx(tx, otherHMAC); err != nil {
+			return err
+		}
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	if _, err := tx.Exec(
+		`INSERT INTO users (tg_hmac, state, wakatime_hmac, wakatime_enc) VALUES (?, ?, ?, ?)
+		 ON CONFLICT(tg_hmac) DO UPDATE SET
+			wakatime_hmac = excluded.wakatime_hmac,
+			wakatime_enc  = excluded.wakatime_enc,
+			state         = CASE WHEN users.state = ? THEN ? ELSE users.state END`,
+		tgKey, StateWakatime, wkKey, enc, StatePrefs, StateWakatime,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// SetPrefs сохраняет строку настроек кастомизации в зашифрованном виде.
+// Если строки ещё нет, создаёт её в состоянии StatePrefs. Пустая строка очищает настройки
+// (и удаляет строку, если у неё нет других привязок).
+func (s *Store) SetPrefs(tgID int64, prefs string) error {
+	key := s.tgHMAC(tgID)
+	if prefs == "" {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.Exec(`UPDATE users SET prefs_enc = x'' WHERE tg_hmac = ?`, key); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM users WHERE tg_hmac = ? AND state = ?`, key, StatePrefs); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+
+	enc, err := s.seal(tgID, prefs)
+	if err != nil {
+		return err
+	}
 	_, err = s.db.Exec(
-		`INSERT INTO users (tg_hmac, state, wakatime_enc) VALUES (?, ?, ?)
-		 ON CONFLICT(tg_hmac) DO UPDATE SET wakatime_enc = excluded.wakatime_enc`,
-		s.tgHMAC(tgID), StateWakatime, enc,
+		`INSERT INTO users (tg_hmac, state, prefs_enc) VALUES (?, ?, ?)
+		 ON CONFLICT(tg_hmac) DO UPDATE SET prefs_enc = excluded.prefs_enc`,
+		key, StatePrefs, enc,
 	)
 	return err
 }
 
+// unlinkGitHubTx очищает GitHub-привязку в рамках транзакции.
+// При наличии WakaTime или настроек строка сохраняется в StateWakatime/StatePrefs; иначе удаляется.
+func unlinkGitHubTx(tx *sql.Tx, key []byte, requireGitHubState bool) (bool, error) {
+	extraCond := ""
+	var stateArgs []any
+	if requireGitHubState {
+		extraCond = " AND state IN (?, ?)"
+		stateArgs = []any{StatePending, StateVerified}
+	}
+
+	updateWith := func(nextState, extraWhere string) (bool, error) {
+		args := append([]any{nextState, key}, stateArgs...)
+		res, err := tx.Exec(
+			`UPDATE users SET state = ?, login_hmac = x'', login_enc = x'', device_enc = x'', user_code_enc = x'',
+			 verify_uri = '', poll_interval = 0, next_poll = 0, code_expires = 0, verified_at = 0
+			 WHERE tg_hmac = ?`+extraCond+extraWhere,
+			args...,
+		)
+		if err != nil {
+			return false, err
+		}
+		n, _ := res.RowsAffected()
+		return n > 0, nil
+	}
+
+	if ok, err := updateWith(StateWakatime, ` AND length(wakatime_enc) > 0`); err != nil || ok {
+		return ok, err
+	}
+	if ok, err := updateWith(StatePrefs, ` AND length(wakatime_enc) = 0 AND length(prefs_enc) > 0`); err != nil || ok {
+		return ok, err
+	}
+
+	delArgs := append([]any{key}, stateArgs...)
+	res, err := tx.Exec(
+		`DELETE FROM users WHERE tg_hmac = ?`+extraCond+` AND length(wakatime_enc) = 0 AND length(prefs_enc) = 0`,
+		delArgs...,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 // UnlinkGitHub снимает GitHub-привязку (или незавершённую заявку).
-// Если есть WakaTime UUID, строка остаётся в состоянии StateWakatime, иначе удаляется.
+// Если есть WakaTime UUID или prefs, строка остаётся в состоянии StateWakatime/StatePrefs, иначе удаляется.
 func (s *Store) UnlinkGitHub(tgID int64) error {
 	key := s.tgHMAC(tgID)
 	tx, err := s.db.Begin()
@@ -470,29 +646,36 @@ func (s *Store) UnlinkGitHub(tgID int64) error {
 	}
 	defer tx.Rollback()
 
-	res, err := tx.Exec(
-		`UPDATE users SET state = ?, login_hmac = x'', login_enc = x'', device_enc = x'', user_code_enc = x'',
-		 verify_uri = '', poll_interval = 0, next_poll = 0, code_expires = 0, verified_at = 0
-		 WHERE tg_hmac = ? AND state != ? AND length(wakatime_enc) > 0`,
-		StateWakatime, key, StateWakatime,
-	)
+	unlinked, err := unlinkGitHubTx(tx, key, true)
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		res, err = tx.Exec(
-			`DELETE FROM users WHERE tg_hmac = ? AND state != ? AND length(wakatime_enc) = 0`,
-			key, StateWakatime,
-		)
-		if err != nil {
-			return err
-		}
-		if n, _ = res.RowsAffected(); n == 0 {
-			return ErrNotFound // GitHub не был привязан
-		}
+	if !unlinked {
+		return ErrNotFound // GitHub не был привязан
 	}
 	return tx.Commit()
+}
+
+// unlinkWakatimeTx снимает WakaTime-привязку в рамках транзакции.
+// При наличии prefs строка StateWakatime переводится в StatePrefs; без prefs и GitHub — удаляется.
+func unlinkWakatimeTx(tx *sql.Tx, key []byte) (bool, error) {
+	res, err := tx.Exec(`UPDATE users SET wakatime_enc = x'', wakatime_hmac = x'' WHERE tg_hmac = ? AND length(wakatime_enc) > 0`, key)
+	if err != nil {
+		return false, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return false, nil
+	}
+	if _, err := tx.Exec(
+		`UPDATE users SET state = ? WHERE tg_hmac = ? AND state = ? AND length(prefs_enc) > 0`,
+		StatePrefs, key, StateWakatime,
+	); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`DELETE FROM users WHERE tg_hmac = ? AND state = ? AND length(prefs_enc) = 0`, key, StateWakatime); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Store) UnlinkWakatime(tgID int64) error {
@@ -503,20 +686,17 @@ func (s *Store) UnlinkWakatime(tgID int64) error {
 	}
 	defer tx.Rollback()
 
-	res, err := tx.Exec(`UPDATE users SET wakatime_enc = x'' WHERE tg_hmac = ? AND length(wakatime_enc) > 0`, key)
+	unlinked, err := unlinkWakatimeTx(tx, key)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	if !unlinked {
 		return ErrNotFound // UUID не был привязан
-	}
-	if _, err := tx.Exec(`DELETE FROM users WHERE tg_hmac = ? AND state = ?`, key, StateWakatime); err != nil {
-		return err
 	}
 	return tx.Commit()
 }
 
-// Delete полностью убирает строку: и GitHub, и WakaTime. Освобождает логин.
+// Delete полностью убирает строку: GitHub, WakaTime и prefs. Освобождает логин.
 func (s *Store) Delete(tgID int64) error {
 	res, err := s.db.Exec(`DELETE FROM users WHERE tg_hmac = ?`, s.tgHMAC(tgID))
 	if err != nil {
@@ -528,8 +708,26 @@ func (s *Store) Delete(tgID int64) error {
 	return nil
 }
 
+// ExpirePending снимает просроченную незавершённую заявку одного пользователя:
+// как и CleanupExpired, строка с WakaTime/prefs откатывается в StateWakatime/StatePrefs,
+// пустая — удаляется. Действует только на state=pending с истёкшим code_expires.
+func (s *Store) ExpirePending(tgID int64, now int64) error {
+	key := s.tgHMAC(tgID)
+	cond := `tg_hmac = ? AND state = ? AND code_expires > 0 AND code_expires < ?`
+	clear := `UPDATE users SET state = ?, login_hmac = x'', login_enc = x'', device_enc = x'', user_code_enc = x'',
+	 verify_uri = '', poll_interval = 0, next_poll = 0, code_expires = 0, verified_at = 0 WHERE ` + cond
+	if _, err := s.db.Exec(clear+` AND length(wakatime_enc) > 0`, StateWakatime, key, StatePending, now); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(clear+` AND length(wakatime_enc) = 0 AND length(prefs_enc) > 0`, StatePrefs, key, StatePending, now); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(`DELETE FROM users WHERE `+cond+` AND length(wakatime_enc) = 0 AND length(prefs_enc) = 0`, key, StatePending, now)
+	return err
+}
+
 // CleanupExpired снимает просроченные незавершённые заявки.
-// Строки с WakaTime UUID откатываются в StateWakatime, остальные удаляются.
+// Строки с WakaTime UUID / prefs откатываются в StateWakatime / StatePrefs, остальные удаляются.
 func (s *Store) CleanupExpired(now int64) (int64, error) {
 	cond := `state = ? AND code_expires > 0 AND code_expires < ?`
 	if _, err := s.db.Exec(
@@ -540,7 +738,15 @@ func (s *Store) CleanupExpired(now int64) (int64, error) {
 	); err != nil {
 		return 0, err
 	}
-	res, err := s.db.Exec(`DELETE FROM users WHERE `+cond+` AND length(wakatime_enc) = 0`, StatePending, now)
+	if _, err := s.db.Exec(
+		`UPDATE users SET state = ?, login_hmac = x'', login_enc = x'', device_enc = x'', user_code_enc = x'',
+		 verify_uri = '', poll_interval = 0, next_poll = 0, code_expires = 0, verified_at = 0
+		 WHERE `+cond+` AND length(wakatime_enc) = 0 AND length(prefs_enc) > 0`,
+		StatePrefs, StatePending, now,
+	); err != nil {
+		return 0, err
+	}
+	res, err := s.db.Exec(`DELETE FROM users WHERE `+cond+` AND length(wakatime_enc) = 0 AND length(prefs_enc) = 0`, StatePending, now)
 	if err != nil {
 		return 0, err
 	}

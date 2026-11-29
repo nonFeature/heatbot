@@ -1,0 +1,14 @@
+.git
+.github
+.DS_Store
+.env
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.exe
+*.exe~
+dist
+run.cmd
+README.md
+DESIGN.md

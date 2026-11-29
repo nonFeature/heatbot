@@ -65,19 +65,19 @@ func TestLinkWakatimeErrors(t *testing.T) {
 	}
 }
 
-// u-wk видит привязку WakaTime и без GitHub-аккаунта: state не важен, важен WakatimeID.
-func TestLookupWakatimeWakaOnly(t *testing.T) {
+// ua видит привязку WakaTime и без GitHub-аккаунта: state не важен, важен WakatimeID.
+func TestLookupAllWakaOnly(t *testing.T) {
 	h, _ := newHandler(t)
 	h.Wakatime = &fakeWakatime{id: testWakaID}
 	h.Handle(context.Background(), 1001, "l-wk k")
 
-	if got := h.Handle(context.Background(), 2002, "u-wk 1001"); got != "wakatime "+testWakaID {
+	if got := h.Handle(context.Background(), 2002, "ua 1001"); got != "info - "+testWakaID+" -" {
 		t.Fatalf("lookup: %q", got)
 	}
-	if got := h.Handle(context.Background(), 2002, "u-wk 3003"); got != "none" {
+	if got := h.Handle(context.Background(), 2002, "ua 3003"); got != "none" {
 		t.Fatalf("unknown: %q", got)
 	}
-	if got := h.Handle(context.Background(), 2002, "u-wk abc"); got != "err id" {
+	if got := h.Handle(context.Background(), 2002, "ua abc"); got != "err id" {
 		t.Fatalf("bad arg: %q", got)
 	}
 }
@@ -91,18 +91,15 @@ func TestUnlinkWakatimeKeepsGitHub(t *testing.T) {
 	// Полный GitHub-цикл поверх waka-строки.
 	gh.poll = "octocat"
 	h.Handle(context.Background(), 1001, "l")
-	if got := h.Handle(context.Background(), 1001, "c"); got != "login octocat" {
+	if got := h.Handle(context.Background(), 1001, "ua 1001"); got != "info octocat "+testWakaID+" -" {
 		t.Fatalf("github flow: %q", got)
 	}
 
 	if got := h.Handle(context.Background(), 1001, "d-wk"); got != "deleted" {
 		t.Fatalf("unlink: %q", got)
 	}
-	if got := h.Handle(context.Background(), 2002, "u-wk 1001"); got != "none" {
-		t.Fatalf("waka gone: %q", got)
-	}
-	if got := h.Handle(context.Background(), 2002, "u 1001"); got != "login octocat" {
-		t.Fatalf("github kept: %q", got)
+	if got := h.Handle(context.Background(), 2002, "ua 1001"); got != "info octocat - -" {
+		t.Fatalf("github kept, waka gone: %q", got)
 	}
 	if got := h.Handle(context.Background(), 1001, "d-wk"); got != "err none" {
 		t.Fatalf("double unlink: %q", got)
@@ -136,5 +133,32 @@ func TestLinkWakatimeOverwrites(t *testing.T) {
 	user, err := h.Store.Get(1001)
 	if err != nil || user.WakatimeID != "ffffffff-ffff-ffff-ffff-ffffffffffff" {
 		t.Fatalf("stored after relink: %q %v", user.WakatimeID, err)
+	}
+}
+
+// Повторная привязка того же WakaTime-ключа с нового TG-аккаунта переносит UUID
+// на нового владельца, не затрагивая GitHub-привязку старого.
+func TestLinkWakatimeRebindTransfersOwnership(t *testing.T) {
+	h, gh := newHandler(t)
+	h.Wakatime = &fakeWakatime{id: testWakaID}
+
+	_ = h.Handle(context.Background(), 1001, "l")
+	gh.poll = "octocat"
+	_ = h.Handle(context.Background(), 1001, "ua 1001")
+	if got := h.Handle(context.Background(), 1001, "l-wk key-1"); got != "wakatime "+testWakaID {
+		t.Fatalf("first link-wakatime: %q", got)
+	}
+
+	if got := h.Handle(context.Background(), 2002, "l-wk key-2"); got != "wakatime "+testWakaID {
+		t.Fatalf("rebind link-wakatime: %q", got)
+	}
+	if got := h.Handle(context.Background(), 3003, "ua 2002"); got != "info - "+testWakaID+" -" {
+		t.Fatalf("lookup new owner: %q", got)
+	}
+	if got := h.Handle(context.Background(), 3003, "ua 1001"); got != "info octocat - -" {
+		t.Fatalf("old owner: waka unbound, github stays: %q", got)
+	}
+	if got := h.Handle(context.Background(), 1001, "d-wk"); got != "err none" {
+		t.Fatalf("unlink old owner wakatime: %q", got)
 	}
 }

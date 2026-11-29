@@ -1,0 +1,15 @@
+services:
+  heatbot:
+    build: .
+    image: ghcr.io/nonfeature/heatbot:latest
+    container_name: gh-heatmap-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DB_PATH: /data/gh-heatmap.db
+    volumes:
+      - heatbot_data:/data
+
+volumes:
+  heatbot_data:

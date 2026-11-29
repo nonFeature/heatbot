@@ -239,12 +239,16 @@ func commandTag(query string) string {
 	switch strings.ToLower(fields[0]) {
 	case "l", "link":
 		return "l"
-	case "c", "check":
-		return "c"
-	case "u", "get":
-		return "u"
+	case "ua", "get-all":
+		return "ua"
 	case "d", "delete":
 		return "d"
+	case "l-wk", "link-wakatime":
+		return "l-wk"
+	case "d-wk", "delete-wakatime":
+		return "d-wk"
+	case "sp", "set-prefs":
+		return "sp"
 	default:
 		return "unknown"
 	}

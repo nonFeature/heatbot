@@ -162,22 +162,20 @@ func (h *Handler) Handle(ctx context.Context, from int64, query string) string {
 			return "err token"
 		}
 		return h.LinkWakatime(ctx, from, fields[1])
-	case "u-wk", "get-wakatime":
-		if len(fields) < 2 {
-			return "err id"
-		}
-		return h.LookupWakatime(from, fields[1])
 	case "d-wk", "delete-wakatime":
 		return h.UnlinkWakatime(from)
-	case "c", "check":
-		return h.Check(ctx, from)
-	case "u", "get":
+	case "ua", "get-all":
 		if len(fields) < 2 {
 			return "err id"
 		}
-		return h.Lookup(from, fields[1])
+		return h.LookupAll(ctx, from, fields[1])
 	case "d", "delete":
 		return h.Unlink(from)
+	case "sp", "set-prefs":
+		if len(fields) < 2 {
+			return "err prefs"
+		}
+		return h.SetPrefs(from, fields[1])
 	default:
 		// Неизвестный запрос — тоже тишина: никаких подсказок в выдаче.
 		return ""
@@ -260,27 +258,28 @@ func (h *Handler) LinkWakatime(ctx context.Context, from int64, key string) stri
 	return "wakatime " + id
 }
 
-// Check — «c»: опрос device flow, при успехе запись становится verified.
-func (h *Handler) Check(ctx context.Context, from int64) string {
-	current, err := h.Store.Get(from)
-	if err != nil {
-		return "err none"
+// pendingAnswer — «pending <минут до истечения кода>».
+func pendingAnswer(expiry, now int64) string {
+	left := (expiry - now) / 60
+	if left < 0 {
+		left = 0
 	}
-	if current.Verified() {
-		return "login " + current.Login
-	}
+	return fmt.Sprintf("pending %d", left)
+}
+
+// advancePending — один тик device flow по живой pending-заявке: опрос GitHub с
+// троттлингом (NextPoll), slow_down растягивает интервал, просроченная заявка
+// снимается через ExpirePending (WakaTime/prefs записи при этом не трогаются).
+// activated=true — заявка только что подтвердилась, логин уже в базе.
+func (h *Handler) advancePending(ctx context.Context, from int64, current store.User) (answer string, activated bool) {
 	now := h.Now().Unix()
 	if current.CodeExpiry < now {
-		_ = h.Store.Delete(from)
-		return "err expired"
+		_ = h.Store.ExpirePending(from, now)
+		return "err expired", false
 	}
 	// GitHub нельзя опрашивать чаще разрешённого: он отвечает slow_down и не отдаёт токен.
 	if current.NextPoll > now {
-		left := (current.CodeExpiry - now) / 60
-		if left < 0 {
-			left = 0
-		}
-		return fmt.Sprintf("pending %d", left)
+		return pendingAnswer(current.CodeExpiry, now), false
 	}
 	interval := current.PollInterval
 	if interval <= 0 {
@@ -293,51 +292,48 @@ func (h *Handler) Check(ctx context.Context, from int64) string {
 		if h.Log != nil {
 			h.Log.Info("oauth slow_down", "interval", interval)
 		}
-		return "pending slow"
+		return "pending slow", false
 	}
 	if errors.Is(err, githubapi.ErrExpired) {
-		_ = h.Store.Delete(from)
-		return "err expired"
+		// GitHub сообщил о смерти кода раньше нашего срока: считаем заявку просроченной.
+		_ = h.Store.ExpirePending(from, current.CodeExpiry+1)
+		return "err expired", false
 	}
 	if errors.Is(err, githubapi.ErrPending) {
 		h.Store.SetPoll(from, interval, now+interval)
 		if h.Log != nil {
 			h.Log.Info("oauth pending", "left_s", current.CodeExpiry-now)
 		}
-		left := (current.CodeExpiry - now) / 60
-		if left < 0 {
-			left = 0
-		}
-		return fmt.Sprintf("pending %d", left)
+		return pendingAnswer(current.CodeExpiry, now), false
 	}
 	if err != nil {
-		return h.answerCode("poll", err)
+		return h.answerCode("poll", err), false
 	}
 	// Логин пришёл из GET /user по токену, который выдал GitHub: это и есть владелец аккаунта.
 	login = strings.TrimSpace(login)
 	if !loginRe.MatchString(login) {
-		_ = h.Store.Delete(from)
+		_ = h.Store.ExpirePending(from, current.CodeExpiry+1)
 		if h.Log != nil {
 			h.Log.Error("oauth login invalid")
 		}
-		return "err github"
+		return "err github", false
 	}
 	if err := h.Store.Activate(from, login); err != nil {
-		if errors.Is(err, store.ErrLoginTaken) {
-			_ = h.Store.Delete(from)
-			return "err taken"
-		}
-		return "err db"
+		return "err db", false
 	}
 	if h.Log != nil {
 		h.Log.Info("oauth confirmed")
 	}
-	return "login " + login
+	return "login " + login, true
 }
 
-// Lookup — «u <id>»: отдаёт связку с учётом rate limit. При превышении лимита
-// возвращает none, чтобы не подсвечивать скрейперам факт ограничения.
-func (h *Handler) Lookup(from int64, raw string) string {
+// LookupAll — «ua <id>»: всё о профиле одной строкой —
+// «info <login|-> <wakatime|-> <prefs|->», прочерк = нет привязки или настроек.
+// Чужие id — обычный lookup с rate limit. Свой id (from == id) лимитом не режется
+// (клиент опрашивает его в цикле привязки) и дополнительно двигает device flow:
+// живая pending-заявка возвращает «pending …»/«err …», а при подтверждении
+// ответом сразу уходит полный info.
+func (h *Handler) LookupAll(ctx context.Context, from int64, raw string) string {
 	id, err := strconv.ParseInt(strings.TrimPrefix(raw, "@"), 10, 64)
 	if err != nil {
 		return "err id"
@@ -346,31 +342,39 @@ func (h *Handler) Lookup(from int64, raw string) string {
 	if id <= 0 {
 		return "none"
 	}
-	if !h.limiter.allowLookup(from, id, h.Now()) {
+	self := from == id
+	if !self && !h.limiter.allowLookup(from, id, h.Now()) {
+		// При превышении лимита отвечаем none, чтобы не подсвечивать скрейперам факт ограничения.
 		return "none"
 	}
 	user, err := h.Store.Get(id)
-	if err != nil || !user.Verified() {
+	if self && err == nil && user.State == store.StatePending && user.DeviceCode != "" {
+		answer, activated := h.advancePending(ctx, id, user)
+		if !activated {
+			return answer
+		}
+		if user, err = h.Store.Get(id); err != nil {
+			return "none"
+		}
+	} else if err != nil {
 		return "none"
 	}
-	return "login " + user.Login
-}
-
-// LookupWakatime — «u-wk <id>»: публичный UUID привязки WakaTime. Привязка
-// самодостаточна: state не смотрим, важен только факт наличия WakatimeID.
-func (h *Handler) LookupWakatime(from int64, raw string) string {
-	id, err := strconv.ParseInt(strings.TrimPrefix(raw, "@"), 10, 64)
-	if err != nil {
-		return "err id"
+	login := "-"
+	if user.Verified() && user.Login != "" {
+		login = user.Login
 	}
-	if id <= 0 || !h.limiter.allowLookup(from, id, h.Now()) {
+	waka := "-"
+	if user.WakatimeID != "" {
+		waka = user.WakatimeID
+	}
+	prefs := "-"
+	if user.Prefs != "" {
+		prefs = user.Prefs
+	}
+	if login == "-" && waka == "-" && prefs == "-" {
 		return "none"
 	}
-	user, err := h.Store.Get(id)
-	if err != nil || user.WakatimeID == "" {
-		return "none"
-	}
-	return "wakatime " + user.WakatimeID
+	return fmt.Sprintf("info %s %s %s", login, waka, prefs)
 }
 
 // Unlink — «d»: снимает GitHub, WakaTime не трогает.
@@ -387,4 +391,66 @@ func (h *Handler) UnlinkWakatime(from int64) string {
 		return "err none"
 	}
 	return "deleted"
+}
+
+// normalizePrefs проверяет и канонизирует строку кастомизации профиля:
+// «order=...;waka=...;gh_view=...;wk_view=...;hide=...» (без пробелов, только известные значения).
+func normalizePrefs(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > 256 {
+		return "", false
+	}
+	viewAllowed := map[string]bool{"auto": true, "large": true, "compact": true, "full": true}
+	allowed := map[string]map[string]bool{
+		"order":   {"github_first": true, "wakatime_first": true},
+		"waka":    {"both": true, "heatmap": true, "stats": true},
+		"gh_view": viewAllowed,
+		"wk_view": viewAllowed,
+		"hide":    {"0": true, "1": true},
+	}
+	parsed := make(map[string]string, 5)
+	for _, part := range strings.Split(raw, ";") {
+		if part == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(part, "=")
+		if !ok {
+			return "", false
+		}
+		k = strings.ToLower(strings.TrimSpace(k))
+		v = strings.ToLower(strings.TrimSpace(v))
+		vals, validKey := allowed[k]
+		if !validKey || !vals[v] {
+			return "", false
+		}
+		parsed[k] = v
+	}
+	if len(parsed) == 0 {
+		return "", false
+	}
+	var out []string
+	for _, k := range []string{"order", "waka", "gh_view", "wk_view", "hide"} {
+		if v, ok := parsed[k]; ok {
+			out = append(out, k+"="+v)
+		}
+	}
+	return strings.Join(out, ";"), true
+}
+
+// SetPrefs — «sp <spec>»: сохраняет публичную кастомизацию автора запроса.
+func (h *Handler) SetPrefs(from int64, raw string) string {
+	if from <= 0 {
+		return "err id"
+	}
+	canonical, ok := normalizePrefs(raw)
+	if !ok {
+		return "err prefs"
+	}
+	if !h.limiter.allowLink(from, h.Now()) {
+		return "err ratelimit"
+	}
+	if err := h.Store.SetPrefs(from, canonical); err != nil {
+		return "err db"
+	}
+	return "prefs " + canonical
 }
