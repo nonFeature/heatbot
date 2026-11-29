@@ -26,11 +26,16 @@ const (
 )
 
 var loginRe = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`)
+var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // GitHub — то, что нужно от GitHub API (в тестах подменяется).
 type GitHub interface {
 	StartDeviceFlow(ctx context.Context, clientID string) (githubapi.DeviceCode, error)
 	PollDeviceFlow(ctx context.Context, clientID, deviceCode string) (string, error)
+}
+
+type Wakatime interface {
+	CurrentUserID(ctx context.Context, apiKey string) (string, error)
 }
 
 type userRate struct {
@@ -115,10 +120,10 @@ func (rl *rateLimiter) allowLink(from int64, now time.Time) bool {
 	return true
 }
 
-// Handler разбирает inline-запросы и отвечает строками протокола.
 type Handler struct {
 	Store    *store.Store
 	GitHub   GitHub
+	Wakatime Wakatime
 	ClientID string
 	Now      func() time.Time
 	Log      *slog.Logger
@@ -152,6 +157,11 @@ func (h *Handler) Handle(ctx context.Context, from int64, query string) string {
 		// Логин больше не спрашиваем: его вернёт OAuth-приложение после подтверждения.
 		// Старые клиенты присылали «l <login>» — лишний аргумент просто игнорируем.
 		return h.Link(ctx, from)
+	case "l-wk", "link-wakatime":
+		if len(fields) < 2 {
+			return "err token not found"
+		}
+		return h.Lookup(from, fields[1])
 	case "c", "check":
 		return h.Check(ctx, from)
 	case "u", "get":
@@ -202,7 +212,7 @@ func (h *Handler) Link(ctx context.Context, from int64) string {
 		h.Log.Info("oauth start", "expires_min", int64(PendingTTL/time.Minute))
 	}
 	return codeAnswer(dev.UserCode, uri)
-}
+} 
 
 // codeAnswer — формат ответа: код и ссылка на страницу ввода, как её отдал GitHub.
 func codeAnswer(userCode, uri string) string {
@@ -210,6 +220,20 @@ func codeAnswer(userCode, uri string) string {
 		uri = "https://github.com/login/device"
 	}
 	return fmt.Sprintf("code %s %s", userCode, uri)
+}
+
+func (h *Handler) LinkWakatime(from int64, raw string) string {
+	id := strings.ToLower(strings.TrimSpace(raw))
+	if !uuidRe.MatchString(id) {
+		return "err uuid"
+	}
+	if !h.limiter.allowLink(from, h.Now()) {
+		return "err ratelimit"
+	}
+	if err := h.Store.SetWakatime(from, id); err != nil {
+		return "err db"
+	}
+	return "wakatime " + id
 }
 
 // Check — «c»: опрос device flow, при успехе запись становится verified.
@@ -308,9 +332,32 @@ func (h *Handler) Lookup(from int64, raw string) string {
 	return "login " + user.Login
 }
 
-// Unlink — «d»: удаляет свою связку.
+func (h *Handler) LookupWakatime(from int64, raw string) string {
+	id, err := strconv.ParseInt(strings.TrimPrefix(raw, "@"), 10, 64)
+	if err != nil {
+		return "err id"
+	}
+	if id <= 0 || !h.limiter.allowLookup(from, id, h.Now()) {
+		return "none"
+	}
+	user, err := h.Store.Get(id)
+	if err != nil || !user.Verified() || user.WakatimeID == "" {
+		return "none"
+	}
+	return "wakatime " + user.WakatimeID
+}
+
+// Unlink — «d»: снимает GitHub, WakaTime не трогает.
 func (h *Handler) Unlink(from int64) string {
-	if err := h.Store.Delete(from); err != nil {
+	if err := h.Store.UnlinkGitHub(from); err != nil {
+		return "err none"
+	}
+	return "deleted"
+}
+
+// UnlinkWakatime — «d-wk»: снимает WakaTime, GitHub не трогает.
+func (h *Handler) UnlinkWakatime(from int64) string {
+	if err := h.Store.UnlinkWakatime(from); err != nil {
 		return "err none"
 	}
 	return "deleted"
