@@ -1,5 +1,5 @@
-// Package inline — вся логика бота: четыре строковых запроса и строковые ответы.
-// Ни HTTP, ни токенов: бот только пишет пару Telegram↔GitHub и читает её.
+// Package inline — вся логика бота: строковые запросы и строковые ответы.
+// Ни HTTP, ни токенов: бот только пишет пары Telegram↔GitHub/WakaTime и читает их.
 package inline
 
 import (
@@ -15,6 +15,7 @@ import (
 
 	"github.com/tecxz5/gh-heatmap-backend/internal/githubapi"
 	"github.com/tecxz5/gh-heatmap-backend/internal/store"
+	"github.com/tecxz5/gh-heatmap-backend/internal/wakatime"
 )
 
 const (
@@ -26,7 +27,6 @@ const (
 )
 
 var loginRe = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`)
-var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // GitHub — то, что нужно от GitHub API (в тестах подменяется).
 type GitHub interface {
@@ -159,9 +159,16 @@ func (h *Handler) Handle(ctx context.Context, from int64, query string) string {
 		return h.Link(ctx, from)
 	case "l-wk", "link-wakatime":
 		if len(fields) < 2 {
-			return "err token not found"
+			return "err token"
 		}
-		return h.Lookup(from, fields[1])
+		return h.LinkWakatime(ctx, from, fields[1])
+	case "u-wk", "get-wakatime":
+		if len(fields) < 2 {
+			return "err id"
+		}
+		return h.LookupWakatime(from, fields[1])
+	case "d-wk", "delete-wakatime":
+		return h.UnlinkWakatime(from)
 	case "c", "check":
 		return h.Check(ctx, from)
 	case "u", "get":
@@ -212,7 +219,7 @@ func (h *Handler) Link(ctx context.Context, from int64) string {
 		h.Log.Info("oauth start", "expires_min", int64(PendingTTL/time.Minute))
 	}
 	return codeAnswer(dev.UserCode, uri)
-} 
+}
 
 // codeAnswer — формат ответа: код и ссылка на страницу ввода, как её отдал GitHub.
 func codeAnswer(userCode, uri string) string {
@@ -222,13 +229,30 @@ func codeAnswer(userCode, uri string) string {
 	return fmt.Sprintf("code %s %s", userCode, uri)
 }
 
-func (h *Handler) LinkWakatime(from int64, raw string) string {
-	id := strings.ToLower(strings.TrimSpace(raw))
-	if !uuidRe.MatchString(id) {
-		return "err uuid"
+// LinkWakatime — «l-wk <api-ключ>»: ключ один раз показывается WakaTime и сразу
+// забывается. В базе и в ответе — только публичный UUID, который WakaTime вернула
+// для владельца ключа; секретный ключ нигде не хранится и не выдаётся.
+func (h *Handler) LinkWakatime(ctx context.Context, from int64, key string) string {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return "err token"
 	}
 	if !h.limiter.allowLink(from, h.Now()) {
 		return "err ratelimit"
+	}
+	if h.Wakatime == nil {
+		return "err disabled"
+	}
+	id, err := h.Wakatime.CurrentUserID(ctx, key)
+	if err != nil {
+		switch {
+		case errors.Is(err, wakatime.ErrInvalidKey):
+			return "err key"
+		case errors.Is(err, wakatime.ErrRateLimit):
+			return "err ratelimit"
+		default:
+			return "err wakatime"
+		}
 	}
 	if err := h.Store.SetWakatime(from, id); err != nil {
 		return "err db"
@@ -332,6 +356,8 @@ func (h *Handler) Lookup(from int64, raw string) string {
 	return "login " + user.Login
 }
 
+// LookupWakatime — «u-wk <id>»: публичный UUID привязки WakaTime. Привязка
+// самодостаточна: state не смотрим, важен только факт наличия WakatimeID.
 func (h *Handler) LookupWakatime(from int64, raw string) string {
 	id, err := strconv.ParseInt(strings.TrimPrefix(raw, "@"), 10, 64)
 	if err != nil {
@@ -341,7 +367,7 @@ func (h *Handler) LookupWakatime(from int64, raw string) string {
 		return "none"
 	}
 	user, err := h.Store.Get(id)
-	if err != nil || !user.Verified() || user.WakatimeID == "" {
+	if err != nil || user.WakatimeID == "" {
 		return "none"
 	}
 	return "wakatime " + user.WakatimeID

@@ -1,0 +1,18 @@
+time=2026-11-29T16:03:27.026+03:00 level=INFO msg=config env_file=.env env_keys=4 db=gh-heatmap.db oauth=true
+time=2026-11-29T16:03:27.511+03:00 level=INFO msg="bot started" username=testnonHeatbot
+time=2026-11-29T16:05:43.895+03:00 level=INFO msg=inline cmd=unknown outcome=err:key ms=932
+time=2026-11-29T16:05:54.509+03:00 level=INFO msg=inline cmd=unknown outcome=none ms=0
+time=2026-11-29T16:10:24.679+03:00 level=INFO msg=config env_file=.env env_keys=4 db=gh-heatmap.db oauth=true
+time=2026-11-29T16:10:25.188+03:00 level=INFO msg="bot started" username=testnonHeatbot
+2026/11/29 16:13:36 INFO wakatime key check raw_len=41 clean_len=41 charset_ok=true
+2026/11/29 16:13:37 INFO wakatime basic auth failed status=403 body="{\"error\": \"API Keys are only for plugins, use your personal oauth token (https://wakatime.com/oauth) instead.\"}"
+2026/11/29 16:13:37 INFO wakatime api_key param failed status=403 body="{\"error\": \"API Keys are only for plugins, use your personal oauth token (https://wakatime.com/oauth) instead.\"}"
+time=2026-11-29T16:13:37.697+03:00 level=INFO msg=inline cmd=unknown outcome=err:key ms=1126
+time=2026-11-29T16:17:53.748+03:00 level=INFO msg=inline cmd=empty outcome=empty ms=0
+time=2026-11-29T16:17:55.374+03:00 level=INFO msg=inline cmd=l outcome=err:already ms=0
+time=2026-11-29T16:17:56.337+03:00 level=INFO msg=inline cmd=unknown outcome=err:token ms=0
+2026/11/29 16:17:56 INFO wakatime key check raw_len=89 clean_len=89 charset_ok=false
+time=2026-11-29T16:17:57.681+03:00 level=INFO msg=inline cmd=unknown outcome=wakatime ms=929
+time=2026-11-29T16:18:16.067+03:00 level=INFO msg=inline cmd=c outcome=login ms=0
+time=2026-11-29T16:18:16.334+03:00 level=INFO msg=inline cmd=unknown outcome=wakatime ms=0
+time=2026-11-29T16:18:16.436+03:00 level=INFO msg=inline cmd=u outcome=login ms=0

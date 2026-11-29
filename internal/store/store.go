@@ -495,7 +495,6 @@ func (s *Store) UnlinkGitHub(tgID int64) error {
 	return tx.Commit()
 }
 
-
 func (s *Store) UnlinkWakatime(tgID int64) error {
 	key := s.tgHMAC(tgID)
 	tx, err := s.db.Begin()
