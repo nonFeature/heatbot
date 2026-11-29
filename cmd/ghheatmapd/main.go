@@ -18,6 +18,7 @@ import (
 	"github.com/tecxz5/gh-heatmap-backend/internal/githubapi"
 	"github.com/tecxz5/gh-heatmap-backend/internal/inline"
 	"github.com/tecxz5/gh-heatmap-backend/internal/store"
+	"github.com/tecxz5/gh-heatmap-backend/internal/wakatime"
 )
 
 const cleanupInterval = 10 * time.Minute
@@ -45,6 +46,7 @@ func main() {
 
 	gh := githubapi.New()
 	handler := inline.New(st, gh, cfg.ClientID)
+	handler.Wakatime = wakatime.New()
 	handler.Log = log
 	b, err := bot.New(cfg, handler, log)
 	if err != nil {
