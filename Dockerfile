@@ -22,7 +22,9 @@ WORKDIR /data
 COPY --from=builder /out/ghheatmapd /usr/local/bin/ghheatmapd
 COPY --from=builder --chown=65532:65532 /data /data
 
-ENV DB_PATH=/data/gh-heatmap.db
+# Всё состояние — /data: .env (ENV_FILE) и база (DB_PATH); папку монтирует compose-файл.
+ENV DB_PATH=/data/gh-heatmap.db \
+    ENV_FILE=/data/.env
 VOLUME ["/data"]
 
 ENTRYPOINT ["/usr/local/bin/ghheatmapd"]

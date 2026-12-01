@@ -8,7 +8,9 @@
 *.log
 *.exe
 *.exe~
+data
 dist
 run.cmd
+docker-up.cmd
 README.md
 DESIGN.md

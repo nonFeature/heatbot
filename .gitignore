@@ -5,6 +5,7 @@ dist/
 /ghheatmapd.exe~
 
 # Runtime data
+data/
 *.db
 *.db-shm
 *.db-wal

@@ -4,12 +4,12 @@ services:
     image: ghcr.io/nonfeature/heatbot:latest
     container_name: gh-heatmap-bot
     restart: unless-stopped
-    env_file:
-      - .env
     environment:
       DB_PATH: /data/gh-heatmap.db
+      ENV_FILE: /data/.env
     volumes:
-      - heatbot_data:/data
-
-volumes:
-  heatbot_data:
+      # Миграция: сюда кладутся .env и gh-heatmap.db (+ -wal/-shm), больше ничего не нужно.
+      - ./data:/data
+    # Владелец /data на Linux-хосте: HEATBOT_UID=$(id -u) HEATBOT_GID=$(id -g) docker compose up -d
+    # Docker Desktop (Windows/macOS) — оставить как есть.
+    user: "${HEATBOT_UID:-65532}:${HEATBOT_GID:-65532}"
