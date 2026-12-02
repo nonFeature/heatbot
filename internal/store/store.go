@@ -10,7 +10,6 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"strings"
 	"time"
@@ -70,7 +69,7 @@ func Open(path, pepper string) (*Store, error) {
 		indexKey: deriveKey([]byte(pepper), "gh-heatmap:index:v1"),
 		encKey:   deriveKey([]byte(pepper), "gh-heatmap:enc:v1"),
 	}
-	if err := s.migrate(); err != nil {
+	if err := s.initSchema(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -171,24 +170,7 @@ func (s *Store) open(tgID int64, ciphertext []byte) (string, error) {
 	return string(plain), nil
 }
 
-func (s *Store) migrate() error {
-	var tableSQL string
-	err := s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'`).Scan(&tableSQL)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	if err == nil && strings.Contains(tableSQL, "tg_id") {
-		if err := s.migratePlaintextToEncrypted(); err != nil {
-			return err
-		}
-	}
-	if err := s.createEncryptedSchema(); err != nil {
-		return err
-	}
-	return s.ensureExtraColumns()
-}
-
-func (s *Store) createEncryptedSchema() error {
+func (s *Store) initSchema() error {
 	_, err := s.db.Exec(`
 CREATE TABLE IF NOT EXISTS users (
   tg_hmac       BLOB    PRIMARY KEY,
@@ -201,168 +183,25 @@ CREATE TABLE IF NOT EXISTS users (
   poll_interval INTEGER NOT NULL DEFAULT 0,
   next_poll     INTEGER NOT NULL DEFAULT 0,
   code_expires  INTEGER NOT NULL DEFAULT 0,
-  verified_at   INTEGER NOT NULL DEFAULT 0
+  verified_at   INTEGER NOT NULL DEFAULT 0,
+  wakatime_enc  BLOB    NOT NULL DEFAULT x'',
+  wakatime_hmac BLOB    NOT NULL DEFAULT x'',
+  prefs_enc     BLOB    NOT NULL DEFAULT x''
 );
-CREATE UNIQUE INDEX IF NOT EXISTS users_login_hmac_unique ON users(login_hmac) WHERE length(login_hmac) > 0;`)
+CREATE UNIQUE INDEX IF NOT EXISTS users_login_hmac_unique ON users(login_hmac) WHERE length(login_hmac) > 0;
+CREATE UNIQUE INDEX IF NOT EXISTS users_wakatime_hmac_unique ON users(wakatime_hmac) WHERE length(wakatime_hmac) > 0;`)
 	return err
-}
-
-// ensureExtraColumns добавляет колонки wakatime_enc, wakatime_hmac, prefs_enc
-// и уникальный индекс по wakatime_hmac в старые и новые базы.
-func (s *Store) ensureExtraColumns() error {
-	cols, err := s.tableColumns("users")
-	if err != nil {
-		return err
-	}
-	for _, col := range []string{"wakatime_enc", "wakatime_hmac", "prefs_enc"} {
-		if !cols[col] {
-			if _, err := s.db.Exec(fmt.Sprintf(`ALTER TABLE users ADD COLUMN %s BLOB NOT NULL DEFAULT x''`, col)); err != nil {
-				return err
-			}
-		}
-	}
-	_, err = s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS users_wakatime_hmac_unique ON users(wakatime_hmac) WHERE length(wakatime_hmac) > 0`)
-	return err
-}
-
-func (s *Store) tableColumns(table string) (map[string]bool, error) {
-	rows, err := s.db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	cols := map[string]bool{}
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull int
-		var dflt sql.NullString
-		var pk int
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			return nil, err
-		}
-		cols[name] = true
-	}
-	return cols, rows.Err()
-}
-
-func (s *Store) migratePlaintextToEncrypted() error {
-	have, err := s.tableColumns("users")
-	if err != nil {
-		return err
-	}
-	colOr := func(name, fallback string) string {
-		if have[name] {
-			return name
-		}
-		return fallback
-	}
-	query := fmt.Sprintf(
-		`SELECT tg_id, login, state, %s, %s, %s, %s, %s, %s, %s FROM users`,
-		colOr("device_code", "''"),
-		colOr("user_code", "''"),
-		colOr("verify_uri", "''"),
-		colOr("poll_interval", "0"),
-		colOr("next_poll", "0"),
-		colOr("code_expires", "0"),
-		colOr("verified_at", "0"),
-	)
-	rows, err := s.db.Query(query)
-	if err != nil {
-		return err
-	}
-	var legacy []User
-	for rows.Next() {
-		var u User
-		if err := rows.Scan(&u.TGID, &u.Login, &u.State, &u.DeviceCode, &u.UserCode, &u.VerifyURI, &u.PollInterval, &u.NextPoll, &u.CodeExpiry, &u.VerifiedAt); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		legacy = append(legacy, u)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	_ = rows.Close()
-
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	for _, stmt := range []string{
-		`DROP TABLE IF EXISTS users_enc`,
-		`CREATE TABLE users_enc (
-  tg_hmac       BLOB    PRIMARY KEY,
-  login_hmac    BLOB    NOT NULL DEFAULT x'',
-  login_enc     BLOB    NOT NULL DEFAULT x'',
-  state         TEXT    NOT NULL,
-  device_enc    BLOB    NOT NULL DEFAULT x'',
-  user_code_enc BLOB    NOT NULL DEFAULT x'',
-  verify_uri    TEXT    NOT NULL DEFAULT '',
-  poll_interval INTEGER NOT NULL DEFAULT 0,
-  next_poll     INTEGER NOT NULL DEFAULT 0,
-  code_expires  INTEGER NOT NULL DEFAULT 0,
-  verified_at   INTEGER NOT NULL DEFAULT 0
-)`,
-	} {
-		if _, err := tx.Exec(stmt); err != nil {
-			return err
-		}
-	}
-
-	for _, u := range legacy {
-		loginEnc, err := s.seal(u.TGID, u.Login)
-		if err != nil {
-			return err
-		}
-		devEnc, err := s.seal(u.TGID, u.DeviceCode)
-		if err != nil {
-			return err
-		}
-		ucEnc, err := s.seal(u.TGID, u.UserCode)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(
-			`INSERT INTO users_enc (tg_hmac, login_hmac, login_enc, state, device_enc, user_code_enc, verify_uri, poll_interval, next_poll, code_expires, verified_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			s.tgHMAC(u.TGID), s.loginHMAC(u.Login), loginEnc, u.State, devEnc, ucEnc, u.VerifyURI, u.PollInterval, u.NextPoll, u.CodeExpiry, u.VerifiedAt,
-		); err != nil {
-			return err
-		}
-	}
-
-	for _, stmt := range []string{
-		`DROP TABLE users`,
-		`ALTER TABLE users_enc RENAME TO users`,
-		`CREATE UNIQUE INDEX users_login_hmac_unique ON users(login_hmac) WHERE length(login_hmac) > 0`,
-	} {
-		if _, err := tx.Exec(stmt); err != nil {
-			return err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	// Очищаем освободившиеся страницы со старыми открытыми данными из .db и WAL.
-	_, _ = s.db.Exec(`VACUUM`)
-	_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
-	return nil
 }
 
 // Get — запись по Telegram ID.
 func (s *Store) Get(tgID int64) (User, error) {
 	var u User
-	var loginEnc, devEnc, ucEnc, wkEnc, wkHMAC, prefsEnc []byte
+	var loginEnc, devEnc, ucEnc, wkEnc, prefsEnc []byte
 	err := s.db.QueryRow(
-		`SELECT login_enc, state, device_enc, user_code_enc, verify_uri, poll_interval, next_poll, code_expires, verified_at, wakatime_enc, wakatime_hmac, prefs_enc
+		`SELECT login_enc, state, device_enc, user_code_enc, verify_uri, poll_interval, next_poll, code_expires, verified_at, wakatime_enc, prefs_enc
 		 FROM users WHERE tg_hmac = ?`,
 		s.tgHMAC(tgID),
-	).Scan(&loginEnc, &u.State, &devEnc, &ucEnc, &u.VerifyURI, &u.PollInterval, &u.NextPoll, &u.CodeExpiry, &u.VerifiedAt, &wkEnc, &wkHMAC, &prefsEnc)
+	).Scan(&loginEnc, &u.State, &devEnc, &ucEnc, &u.VerifyURI, &u.PollInterval, &u.NextPoll, &u.CodeExpiry, &u.VerifiedAt, &wkEnc, &prefsEnc)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrNotFound
 	}
@@ -385,51 +224,7 @@ func (s *Store) Get(tgID int64) (User, error) {
 	if u.Prefs, err = s.open(tgID, prefsEnc); err != nil {
 		return User{}, err
 	}
-	if u.WakatimeID != "" && len(wkHMAC) == 0 {
-		if err := s.backfillWakatimeHMAC(tgID, &u); err != nil {
-			return User{}, err
-		}
-	}
 	return u, nil
-}
-
-// backfillWakatimeHMAC заполняет wakatime_hmac для старых записей при первом чтении по tgID
-// (внутри migrate() сделать это нельзя, т.к. wakatime_enc зашифрован ключом от tgID).
-// Если UUID уже перенесли на другой TG-аккаунт, снимает устаревшую привязку.
-func (s *Store) backfillWakatimeHMAC(tgID int64, u *User) error {
-	tgKey := s.tgHMAC(tgID)
-	wkKey := s.wakatimeHMAC(u.WakatimeID)
-	_, err := s.db.Exec(
-		`UPDATE users SET wakatime_hmac = ? WHERE tg_hmac = ? AND length(wakatime_hmac) = 0`,
-		wkKey, tgKey,
-	)
-	if err == nil {
-		return nil
-	}
-	if !strings.Contains(err.Error(), "UNIQUE constraint failed") {
-		return err
-	}
-
-	tx, txErr := s.db.Begin()
-	if txErr != nil {
-		return txErr
-	}
-	defer tx.Rollback()
-	if _, txErr := unlinkWakatimeTx(tx, tgKey); txErr != nil {
-		return txErr
-	}
-	if txErr := tx.Commit(); txErr != nil {
-		return txErr
-	}
-	u.WakatimeID = ""
-	if u.State == StateWakatime {
-		if u.Prefs != "" {
-			u.State = StatePrefs
-			return nil
-		}
-		return ErrNotFound
-	}
-	return nil
 }
 
 // StartPending записывает заявку с кодом device flow в шифрованном виде.

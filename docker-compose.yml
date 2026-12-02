@@ -1,6 +1,5 @@
 services:
   heatbot:
-    build: .
     image: ghcr.io/nonfeature/heatbot:latest
     container_name: gh-heatmap-bot
     restart: unless-stopped

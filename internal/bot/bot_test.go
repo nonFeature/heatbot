@@ -248,7 +248,7 @@ func TestAnswerLogsNoPII(t *testing.T) {
 			t.Fatalf("PII %q leaked to logs: %s", secret, logged)
 		}
 	}
-	if !strings.Contains(logged, "cmd=u") || !strings.Contains(logged, "outcome=login") {
+	if !strings.Contains(logged, "cmd=u ") || !strings.Contains(logged, "outcome=login") {
 		t.Fatalf("expected anonymized cmd/outcome in log, got: %s", logged)
 	}
 }

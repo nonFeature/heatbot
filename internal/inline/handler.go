@@ -153,25 +153,28 @@ func (h *Handler) Handle(ctx context.Context, from int64, query string) string {
 		return ""
 	}
 	switch strings.ToLower(fields[0]) {
-	case "l", "link":
+	case "l":
 		// Логин больше не спрашиваем: его вернёт OAuth-приложение после подтверждения.
 		// Старые клиенты присылали «l <login>» — лишний аргумент просто игнорируем.
 		return h.Link(ctx, from)
-	case "l-wk", "link-wakatime":
+	case "w":
 		if len(fields) < 2 {
 			return "err token"
 		}
 		return h.LinkWakatime(ctx, from, fields[1])
-	case "d-wk", "delete-wakatime":
+	case "dw":
 		return h.UnlinkWakatime(from)
-	case "ua", "get-all":
-		if len(fields) < 2 {
-			return "err id"
+	case "u":
+		// Без id — свой профиль: from уже есть. «u - <nonce>» — то же
+		// самое, но с хвостом против кеша; прочерк не спутать с id.
+		raw := strconv.FormatInt(from, 10)
+		if len(fields) > 1 && fields[1] != "-" {
+			raw = fields[1]
 		}
-		return h.LookupAll(ctx, from, fields[1])
-	case "d", "delete":
+		return h.LookupAll(ctx, from, raw)
+	case "d":
 		return h.Unlink(from)
-	case "sp", "set-prefs":
+	case "p":
 		if len(fields) < 2 {
 			return "err prefs"
 		}
@@ -227,7 +230,7 @@ func codeAnswer(userCode, uri string) string {
 	return fmt.Sprintf("code %s %s", userCode, uri)
 }
 
-// LinkWakatime — «l-wk <api-ключ>»: ключ один раз показывается WakaTime и сразу
+// LinkWakatime — «w <api-ключ>»: ключ один раз показывается WakaTime и сразу
 // забывается. В базе и в ответе — только публичный UUID, который WakaTime вернула
 // для владельца ключа; секретный ключ нигде не хранится и не выдаётся.
 func (h *Handler) LinkWakatime(ctx context.Context, from int64, key string) string {
@@ -327,12 +330,10 @@ func (h *Handler) advancePending(ctx context.Context, from int64, current store.
 	return "login " + login, true
 }
 
-// LookupAll — «ua <id>»: всё о профиле одной строкой —
-// «info <login|-> <wakatime|-> <prefs|->», прочерк = нет привязки или настроек.
-// Чужие id — обычный lookup с rate limit. Свой id (from == id) лимитом не режется
-// (клиент опрашивает его в цикле привязки) и дополнительно двигает device flow:
-// живая pending-заявка возвращает «pending …»/«err …», а при подтверждении
-// ответом сразу уходит полный info.
+// LookupAll — «u [id]»: профиль одной строкой, «info gh=… wk=… prefs=…»,
+// пустые поля не печатаются. Без id — свой, с id — чужой (с rate limit).
+// Свой профиль лимитом не режется и двигает device flow: pending/err,
+// после подтверждения — сразу info.
 func (h *Handler) LookupAll(ctx context.Context, from int64, raw string) string {
 	id, err := strconv.ParseInt(strings.TrimPrefix(raw, "@"), 10, 64)
 	if err != nil {
@@ -359,22 +360,36 @@ func (h *Handler) LookupAll(ctx context.Context, from int64, raw string) string 
 	} else if err != nil {
 		return "none"
 	}
-	login := "-"
+	login, waka, prefs := "", "", ""
 	if user.Verified() && user.Login != "" {
 		login = user.Login
 	}
-	waka := "-"
 	if user.WakatimeID != "" {
 		waka = user.WakatimeID
 	}
-	prefs := "-"
 	if user.Prefs != "" {
 		prefs = user.Prefs
 	}
-	if login == "-" && waka == "-" && prefs == "-" {
+	return formatInfo(login, waka, prefs)
+}
+
+// formatInfo — только непустые поля с ключами: парсер не сдвинется,
+// если завтра добавить новое.
+func formatInfo(login, waka, prefs string) string {
+	parts := make([]string, 0, 3)
+	if login != "" {
+		parts = append(parts, "gh="+login)
+	}
+	if waka != "" {
+		parts = append(parts, "wk="+waka)
+	}
+	if prefs != "" {
+		parts = append(parts, "prefs="+prefs)
+	}
+	if len(parts) == 0 {
 		return "none"
 	}
-	return fmt.Sprintf("info %s %s %s", login, waka, prefs)
+	return "info " + strings.Join(parts, " ")
 }
 
 // Unlink — «d»: снимает GitHub, WakaTime не трогает.
@@ -385,7 +400,7 @@ func (h *Handler) Unlink(from int64) string {
 	return "deleted"
 }
 
-// UnlinkWakatime — «d-wk»: снимает WakaTime, GitHub не трогает.
+// UnlinkWakatime — «dw»: снимает WakaTime, GitHub не трогает.
 func (h *Handler) UnlinkWakatime(from int64) string {
 	if err := h.Store.UnlinkWakatime(from); err != nil {
 		return "err none"
@@ -437,10 +452,21 @@ func normalizePrefs(raw string) (string, bool) {
 	return strings.Join(out, ";"), true
 }
 
-// SetPrefs — «sp <spec>»: сохраняет публичную кастомизацию автора запроса.
+// SetPrefs — «p <spec>»: кастомизация автора запроса. «p -» сбрасывает:
+// Store.SetPrefs("") чистит prefs_enc и удаляет запись, если кроме prefs
+// в ней ничего нет.
 func (h *Handler) SetPrefs(from int64, raw string) string {
 	if from <= 0 {
 		return "err id"
+	}
+	if strings.TrimSpace(raw) == "-" {
+		if !h.limiter.allowLink(from, h.Now()) {
+			return "err ratelimit"
+		}
+		if err := h.Store.SetPrefs(from, ""); err != nil {
+			return "err db"
+		}
+		return "prefs -"
 	}
 	canonical, ok := normalizePrefs(raw)
 	if !ok {

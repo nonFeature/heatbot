@@ -63,21 +63,21 @@ func TestLinkThenCheck(t *testing.T) {
 		t.Fatalf("pending must not know the login yet, got %q", pending.Login)
 	}
 
-	// Код ещё не введён: «ua» по своему id двигает device flow.
+	// Код ещё не введён: «u» по своему id двигает device flow.
 	gh.pollErr = githubapi.ErrPending
-	if got := h.Handle(context.Background(), 1001, "ua 1001"); !strings.HasPrefix(got, "pending") {
+	if got := h.Handle(context.Background(), 1001, "u 1001"); !strings.HasPrefix(got, "pending") {
 		t.Fatalf("pending: %q", got)
 	}
 	// GitHub подтвердил: логин пришёл из /user, а не из запроса.
 	gh.now = gh.now.Add(10 * time.Second)
 	gh.pollErr = nil
 	gh.poll = "tecxz5"
-	if got := h.Handle(context.Background(), 1001, "ua 1001"); got != "info tecxz5 - -" {
+	if got := h.Handle(context.Background(), 1001, "u 1001"); got != "info gh=tecxz5" {
 		t.Fatalf("confirm: %q", got)
 	}
 	// Повторный запрос отвечает из базы, не дёргая GitHub.
 	polls := gh.polls
-	if got := h.Handle(context.Background(), 1001, "ua 1001"); got != "info tecxz5 - -" {
+	if got := h.Handle(context.Background(), 1001, "u 1001"); got != "info gh=tecxz5" {
 		t.Fatalf("verified: %q", got)
 	}
 	if gh.polls != polls {
@@ -106,18 +106,18 @@ func TestLoginRebindTransfersOwnership(t *testing.T) {
 	h, gh := newHandler(t)
 	_ = h.Handle(context.Background(), 1001, "l")
 	gh.poll = "tecxz5"
-	if got := h.Handle(context.Background(), 1001, "ua 1001"); got != "info tecxz5 - -" {
+	if got := h.Handle(context.Background(), 1001, "u 1001"); got != "info gh=tecxz5" {
 		t.Fatalf("first bind: %q", got)
 	}
 
 	_ = h.Handle(context.Background(), 2002, "l")
-	if got := h.Handle(context.Background(), 2002, "ua 2002"); got != "info tecxz5 - -" {
+	if got := h.Handle(context.Background(), 2002, "u 2002"); got != "info gh=tecxz5" {
 		t.Fatalf("rebind: %q", got)
 	}
-	if got := h.Handle(context.Background(), 3003, "ua 2002"); got != "info tecxz5 - -" {
+	if got := h.Handle(context.Background(), 3003, "u 2002"); got != "info gh=tecxz5" {
 		t.Fatalf("lookup new owner: %q", got)
 	}
-	if got := h.Handle(context.Background(), 3003, "ua 1001"); got != "none" {
+	if got := h.Handle(context.Background(), 3003, "u 1001"); got != "none" {
 		t.Fatalf("old owner must be unbound: %q", got)
 	}
 	if got := h.Handle(context.Background(), 1001, "d"); got != "err none" {
@@ -129,29 +129,29 @@ func TestLookupAllIsOpenToAnyone(t *testing.T) {
 	h, gh := newHandler(t)
 	_ = h.Handle(context.Background(), 1001, "l")
 	gh.poll = "tecxz5"
-	_ = h.Handle(context.Background(), 1001, "ua 1001")
+	_ = h.Handle(context.Background(), 1001, "u 1001")
 
-	const want = "info tecxz5 - -"
-	if got := h.Handle(context.Background(), 1001, "ua 1001"); got != want {
+	const want = "info gh=tecxz5"
+	if got := h.Handle(context.Background(), 1001, "u 1001"); got != want {
 		t.Fatalf("self lookup: %q", got)
 	}
 	// Чужой аккаунт без всякой привязки тоже получает логин.
-	if got := h.Handle(context.Background(), 2002, "ua 1001"); got != want {
+	if got := h.Handle(context.Background(), 2002, "u 1001"); got != want {
 		t.Fatalf("anonymous: %q", got)
 	}
-	if got := h.Handle(context.Background(), 999_999, "ua 1001"); got != want {
+	if got := h.Handle(context.Background(), 999_999, "u 1001"); got != want {
 		t.Fatalf("stranger: %q", got)
 	}
 	// Записи нет — none; pending наружу не отдаётся.
-	if got := h.Handle(context.Background(), 2002, "ua 9999"); got != "none" {
+	if got := h.Handle(context.Background(), 2002, "u 9999"); got != "none" {
 		t.Fatalf("missing: %q", got)
 	}
 	_ = h.Handle(context.Background(), 3003, "l")
-	if got := h.Handle(context.Background(), 2002, "ua 3003"); got != "none" {
+	if got := h.Handle(context.Background(), 2002, "u 3003"); got != "none" {
 		t.Fatalf("pending must stay hidden: %q", got)
 	}
 	// Каналы и группы живут в отрицательных id — не резолвятся вообще.
-	if got := h.Handle(context.Background(), 2002, "ua -1001234567890"); got != "none" {
+	if got := h.Handle(context.Background(), 2002, "u -1001234567890"); got != "none" {
 		t.Fatalf("channel id: %q", got)
 	}
 }
@@ -160,7 +160,7 @@ func TestUnlinkFreesLogin(t *testing.T) {
 	h, gh := newHandler(t)
 	_ = h.Handle(context.Background(), 1001, "l")
 	gh.poll = "tecxz5"
-	_ = h.Handle(context.Background(), 1001, "ua 1001")
+	_ = h.Handle(context.Background(), 1001, "u 1001")
 	if got := h.Handle(context.Background(), 1001, "d"); got != "deleted" {
 		t.Fatalf("unlink: %q", got)
 	}
@@ -174,11 +174,11 @@ func TestExpiredPending(t *testing.T) {
 	h, _ := newHandler(t)
 	_ = h.Handle(context.Background(), 1001, "l")
 	h.Now = func() time.Time { return time.Now().Add(2 * PendingTTL) }
-	if got := h.Handle(context.Background(), 1001, "ua 1001"); got != "err expired" {
+	if got := h.Handle(context.Background(), 1001, "u 1001"); got != "err expired" {
 		t.Fatalf("expired: %q", got)
 	}
 	// Просроченная заявка снята: следующий запрос — уже none.
-	if got := h.Handle(context.Background(), 1001, "ua 1001"); got != "none" {
+	if got := h.Handle(context.Background(), 1001, "u 1001"); got != "none" {
 		t.Fatalf("after expiry: %q", got)
 	}
 }
@@ -218,7 +218,12 @@ func TestEmptyQueryIsSilent(t *testing.T) {
 // старого протокола (c/u/u-wk/gp) тоже молчат.
 func TestUnknownQueryIsSilent(t *testing.T) {
 	h, _ := newHandler(t)
-	for _, query := range []string{"help", "hello", "dunno 123", "/start", "c", "u 1001", "u-wk 1001", "gp 1001"} {
+	for _, query := range []string{
+		"help", "hello", "dunno 123", "/start", "c", "u-wk 1001", "gp 1001",
+		// Удалённые команды и алиасы: молчат, как любой мусор.
+		"ua 1001", "l-wk key", "d-wk", "sp hide=1",
+		"link", "link-wakatime key", "delete", "delete-wakatime", "get-all 1001", "set-prefs hide=1",
+	} {
 		if got := h.Handle(context.Background(), 6001, query); got != "" {
 			t.Fatalf("query %q -> %q", query, got)
 		}
@@ -255,17 +260,17 @@ func TestLookupAllSlowDownAndExpired(t *testing.T) {
 	}
 
 	gh.pollErr = githubapi.ErrSlowDown
-	if got := h.Handle(context.Background(), 9001, "ua 9001"); got != "pending slow" {
+	if got := h.Handle(context.Background(), 9001, "u 9001"); got != "pending slow" {
 		t.Fatalf("slow down: %q", got)
 	}
 
 	gh.now = gh.now.Add(15 * time.Second)
 	gh.pollErr = githubapi.ErrExpired
-	if got := h.Handle(context.Background(), 9001, "ua 9001"); got != "err expired" {
+	if got := h.Handle(context.Background(), 9001, "u 9001"); got != "err expired" {
 		t.Fatalf("expired: %q", got)
 	}
 	// Просроченная заявка удалена: следующий опрос уже без записи.
-	if got := h.Handle(context.Background(), 9001, "ua 9001"); got != "none" {
+	if got := h.Handle(context.Background(), 9001, "u 9001"); got != "none" {
 		t.Fatalf("after expiry: %q", got)
 	}
 }
@@ -276,19 +281,19 @@ func TestLookupAllThrottlesPolls(t *testing.T) {
 	_ = h.Handle(context.Background(), 9101, "l")
 
 	gh.pollErr = githubapi.ErrPending
-	_ = h.Handle(context.Background(), 9101, "ua 9101")
+	_ = h.Handle(context.Background(), 9101, "u 9101")
 	if gh.polls != 1 {
 		t.Fatalf("first poll: %d", gh.polls)
 	}
 	// Сразу же: ответ из троттлинга, GitHub не тронут.
-	if got := h.Handle(context.Background(), 9101, "ua 9101"); !strings.HasPrefix(got, "pending") {
+	if got := h.Handle(context.Background(), 9101, "u 9101"); !strings.HasPrefix(got, "pending") {
 		t.Fatalf("throttled: %q", got)
 	}
 	if gh.polls != 1 {
 		t.Fatalf("poll while throttled: %d", gh.polls)
 	}
 	gh.now = gh.now.Add(6 * time.Second)
-	_ = h.Handle(context.Background(), 9101, "ua 9101")
+	_ = h.Handle(context.Background(), 9101, "u 9101")
 	if gh.polls != 2 {
 		t.Fatalf("after interval: %d", gh.polls)
 	}
@@ -308,27 +313,27 @@ func TestLookupRateLimitReturnsNone(t *testing.T) {
 	h, gh := newHandler(t)
 	_ = h.Handle(context.Background(), 1001, "l")
 	gh.poll = "tecxz5"
-	_ = h.Handle(context.Background(), 1001, "ua 1001")
+	_ = h.Handle(context.Background(), 1001, "u 1001")
 
-	const want = "info tecxz5 - -"
+	const want = "info gh=tecxz5"
 	for i := 0; i < lookupPerMin; i++ {
-		if got := h.Handle(context.Background(), 2002, "ua 1001"); got != want {
+		if got := h.Handle(context.Background(), 2002, "u 1001"); got != want {
 			t.Fatalf("lookup #%d = %q, want %q", i, got, want)
 		}
 	}
 	// Превышение лимита в минуту маскируется под "none".
-	if got := h.Handle(context.Background(), 2002, "ua 1001"); got != "none" {
+	if got := h.Handle(context.Background(), 2002, "u 1001"); got != "none" {
 		t.Fatalf("over minute limit = %q, want none", got)
 	}
 	// Свой id лимитом не режется: клиент опрашивает его в цикле привязки.
 	for i := 0; i < lookupPerMin+5; i++ {
-		if got := h.Handle(context.Background(), 1001, "ua 1001"); got != want {
+		if got := h.Handle(context.Background(), 1001, "u 1001"); got != want {
 			t.Fatalf("self lookup #%d = %q, want %q", i, got, want)
 		}
 	}
 	// Через минуту лимит восстанавливается.
 	gh.now = gh.now.Add(61 * time.Second)
-	if got := h.Handle(context.Background(), 2002, "ua 1001"); got != want {
+	if got := h.Handle(context.Background(), 2002, "u 1001"); got != want {
 		t.Fatalf("after minute reset = %q, want %q", got, want)
 	}
 
@@ -337,104 +342,190 @@ func TestLookupRateLimitReturnsNone(t *testing.T) {
 		if i%lookupPerMin == 0 {
 			gh.now = gh.now.Add(61 * time.Second)
 		}
-		_ = h.Handle(context.Background(), 2002, fmt.Sprintf("ua %d", 50000+i))
+		_ = h.Handle(context.Background(), 2002, fmt.Sprintf("u %d", 50000+i))
 	}
 	gh.now = gh.now.Add(61 * time.Second)
-	if got := h.Handle(context.Background(), 2002, "ua 999999"); got != "none" {
+	if got := h.Handle(context.Background(), 2002, "u 999999"); got != "none" {
 		t.Fatalf("over daily unique limit = %q, want none", got)
 	}
 }
 
 func TestPrefsSyncSetAndGet(t *testing.T) {
 	h, _ := newHandler(t)
-	if got := h.Handle(context.Background(), 1001, "ua 1001"); got != "none" {
+	if got := h.Handle(context.Background(), 1001, "u 1001"); got != "none" {
 		t.Fatalf("empty prefs: %q", got)
 	}
-	if got := h.Handle(context.Background(), 1001, "sp bad=1"); got != "err prefs" {
+	if got := h.Handle(context.Background(), 1001, "p bad=1"); got != "err prefs" {
 		t.Fatalf("invalid prefs: %q", got)
 	}
-	if got := h.Handle(context.Background(), 1001, "sp"); got != "err prefs" {
+	if got := h.Handle(context.Background(), 1001, "p"); got != "err prefs" {
 		t.Fatalf("missing prefs arg: %q", got)
 	}
 
-	got := h.Handle(context.Background(), 1001, "sp waka=heatmap;wk_view=large;order=wakatime_first;gh_view=compact;hide=1 1732460000123")
+	got := h.Handle(context.Background(), 1001, "p waka=heatmap;wk_view=large;order=wakatime_first;gh_view=compact;hide=1 1732460000123")
 	want := "prefs order=wakatime_first;waka=heatmap;gh_view=compact;wk_view=large;hide=1"
 	if got != want {
-		t.Fatalf("sp = %q, want %q", got, want)
+		t.Fatalf("p = %q, want %q", got, want)
 	}
-	info := "info - - order=wakatime_first;waka=heatmap;gh_view=compact;wk_view=large;hide=1"
-	if got := h.Handle(context.Background(), 2002, "ua 1001 1732460000124"); got != info {
-		t.Fatalf("ua stranger = %q, want %q", got, info)
+	info := "info prefs=order=wakatime_first;waka=heatmap;gh_view=compact;wk_view=large;hide=1"
+	if got := h.Handle(context.Background(), 2002, "u 1001 1732460000124"); got != info {
+		t.Fatalf("u stranger = %q, want %q", got, info)
 	}
-	if got := h.Handle(context.Background(), 2002, "ua -100"); got != "none" {
-		t.Fatalf("ua negative = %q", got)
+	if got := h.Handle(context.Background(), 2002, "u -100"); got != "none" {
+		t.Fatalf("u negative = %q", got)
 	}
-	if got := h.Handle(context.Background(), 2002, "ua abc"); got != "err id" {
-		t.Fatalf("ua invalid = %q", got)
+	if got := h.Handle(context.Background(), 2002, "u abc"); got != "err id" {
+		t.Fatalf("u invalid = %q", got)
 	}
 }
 
-// ua отдаёт всё разом: GitHub-логин, WakaTime UUID и prefs одной строкой.
+// «p -» сбрасывает кастомизацию: prefs пропадают из ответа, а prefs-only
+// запись удаляется из базы целиком.
+func TestPrefsReset(t *testing.T) {
+	h, _ := newHandler(t)
+	if got := h.Handle(context.Background(), 1001, "p hide=1"); got != "prefs hide=1" {
+		t.Fatalf("set prefs: %q", got)
+	}
+	if got := h.Handle(context.Background(), 2002, "u 1001"); got != "info prefs=hide=1" {
+		t.Fatalf("before reset: %q", got)
+	}
+	if got := h.Handle(context.Background(), 1001, "p -"); got != "prefs -" {
+		t.Fatalf("reset: %q", got)
+	}
+	if got := h.Handle(context.Background(), 2002, "u 1001"); got != "none" {
+		t.Fatalf("after reset: %q", got)
+	}
+	if _, err := h.Store.Get(1001); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("prefs-only row should be gone, got %v", err)
+	}
+	// Повторный сброс идемпотентен.
+	if got := h.Handle(context.Background(), 1001, "p -"); got != "prefs -" {
+		t.Fatalf("second reset: %q", got)
+	}
+}
+
+// «u» без id — профиль автора запроса: бот сам подставляет from, плагину
+// не нужно знать свой tg_id. С id — чужой профиль, как раньше.
+func TestLookupSelfWithoutID(t *testing.T) {
+	h, gh := newHandler(t)
+	if got := h.Handle(context.Background(), 1001, "u"); got != "none" {
+		t.Fatalf("self empty: %q", got)
+	}
+	if got := h.Handle(context.Background(), 1001, "l"); !strings.HasPrefix(got, "code ") {
+		t.Fatalf("link: %q", got)
+	}
+	// Голый «u» двигает device flow так же, как «u <свой id>».
+	gh.pollErr = githubapi.ErrPending
+	if got := h.Handle(context.Background(), 1001, "u"); !strings.HasPrefix(got, "pending") {
+		t.Fatalf("self pending: %q", got)
+	}
+	gh.now = gh.now.Add(10 * time.Second)
+	gh.pollErr = nil
+	gh.poll = "tecxz5"
+	if got := h.Handle(context.Background(), 1001, "u"); got != "info gh=tecxz5" {
+		t.Fatalf("self info: %q", got)
+	}
+	// Плагин бьёт кеш инлайн-ответов хвостом-nonce: «u - <nonce>» — свой профиль.
+	if got := h.Handle(context.Background(), 1001, "u - 1732460000123"); got != "info gh=tecxz5" {
+		t.Fatalf("self with nonce: %q", got)
+	}
+	// Чужой id — обычный профиль, и он же у чужого аккаунта.
+	if got := h.Handle(context.Background(), 2002, "u 1001"); got != "info gh=tecxz5" {
+		t.Fatalf("foreign: %q", got)
+	}
+	// Свой профиль — без rate limit, и в короткой форме тоже.
+	for i := 0; i < lookupPerMin+5; i++ {
+		if got := h.Handle(context.Background(), 1001, "u"); got != "info gh=tecxz5" {
+			t.Fatalf("self lookup #%d = %q", i, got)
+		}
+	}
+	if got := h.Handle(context.Background(), 2002, "u abc"); got != "err id" {
+		t.Fatalf("bad id: %q", got)
+	}
+}
+
+// u отдаёт всё разом: GitHub-логин, WakaTime UUID и prefs одной строкой.
 func TestLookupAllCombined(t *testing.T) {
 	h, gh := newHandler(t)
 	h.Wakatime = &fakeWakatime{id: testWakaID}
 	_ = h.Handle(context.Background(), 1001, "l")
 	gh.poll = "tecxz5"
-	_ = h.Handle(context.Background(), 1001, "ua 1001")
-	_ = h.Handle(context.Background(), 1001, "l-wk secret-key")
-	_ = h.Handle(context.Background(), 1001, "sp order=wakatime_first;hide=1")
+	_ = h.Handle(context.Background(), 1001, "u 1001")
+	_ = h.Handle(context.Background(), 1001, "w secret-key")
+	_ = h.Handle(context.Background(), 1001, "p order=wakatime_first;hide=1")
 
-	want := "info tecxz5 " + testWakaID + " order=wakatime_first;hide=1"
-	if got := h.Handle(context.Background(), 2002, "ua 1001 1732460000123"); got != want {
-		t.Fatalf("ua full = %q, want %q", got, want)
-	}
-	// Алиас и лишний nonce-хвост не ломают разбор.
-	if got := h.Handle(context.Background(), 2002, "get-all 1001"); got != want {
-		t.Fatalf("get-all = %q, want %q", got, want)
+	want := "info gh=tecxz5 wk=" + testWakaID + " prefs=order=wakatime_first;hide=1"
+	if got := h.Handle(context.Background(), 2002, "u 1001 1732460000123"); got != want {
+		t.Fatalf("u full = %q, want %q", got, want)
 	}
 }
 
-// Частичные привязки: отсутствующие куски подставляются прочерком.
+// Ответ печатает только непустые поля с ключами; имена команд w/dw/p.
+func TestLookupFormat(t *testing.T) {
+	h, _ := newHandler(t)
+	h.Wakatime = &fakeWakatime{id: testWakaID}
+	if got := h.Handle(context.Background(), 3001, "w secret-key"); got != "wakatime "+testWakaID {
+		t.Fatalf("w = %q", got)
+	}
+	if got := h.Handle(context.Background(), 2002, "u 3001"); got != "info wk="+testWakaID {
+		t.Fatalf("waka-only = %q", got)
+	}
+	if got := h.Handle(context.Background(), 3002, "p hide=1"); got != "prefs hide=1" {
+		t.Fatalf("p = %q", got)
+	}
+	if got := h.Handle(context.Background(), 2002, "u 3002"); got != "info prefs=hide=1" {
+		t.Fatalf("prefs-only = %q", got)
+	}
+	if got := h.Handle(context.Background(), 3001, "dw"); got != "deleted" {
+		t.Fatalf("dw = %q", got)
+	}
+	if got := h.Handle(context.Background(), 2002, "u 3001"); got != "none" {
+		t.Fatalf("after dw = %q", got)
+	}
+}
+
+// Частичные привязки: отсутствующие поля просто не печатаются.
 func TestLookupAllPartial(t *testing.T) {
 	h, gh := newHandler(t)
 	h.Wakatime = &fakeWakatime{id: testWakaID}
 
 	// Только WakaTime, без GitHub и prefs.
-	_ = h.Handle(context.Background(), 3001, "l-wk secret-key")
-	want := "info - " + testWakaID + " -"
-	if got := h.Handle(context.Background(), 2002, "ua 3001"); got != want {
-		t.Fatalf("ua waka-only = %q, want %q", got, want)
+	_ = h.Handle(context.Background(), 3001, "w secret-key")
+	want := "info wk=" + testWakaID
+	if got := h.Handle(context.Background(), 2002, "u 3001"); got != want {
+		t.Fatalf("u waka-only = %q, want %q", got, want)
 	}
 
 	// Только GitHub.
 	_ = h.Handle(context.Background(), 3002, "l")
 	gh.poll = "tecxz5"
-	_ = h.Handle(context.Background(), 3002, "ua 3002")
-	if got := h.Handle(context.Background(), 2002, "ua 3002"); got != "info tecxz5 - -" {
-		t.Fatalf("ua gh-only = %q", got)
+	_ = h.Handle(context.Background(), 3002, "u 3002")
+	if got := h.Handle(context.Background(), 2002, "u 3002"); got != "info gh=tecxz5" {
+		t.Fatalf("u gh-only = %q", got)
 	}
 
 	// Только prefs.
-	_ = h.Handle(context.Background(), 3003, "sp hide=1")
-	if got := h.Handle(context.Background(), 2002, "ua 3003"); got != "info - - hide=1" {
-		t.Fatalf("ua prefs-only = %q", got)
+	_ = h.Handle(context.Background(), 3003, "p hide=1")
+	if got := h.Handle(context.Background(), 2002, "u 3003"); got != "info prefs=hide=1" {
+		t.Fatalf("u prefs-only = %q", got)
 	}
 
 	// Ничего нет / не тот id / pending наружу не светится.
-	if got := h.Handle(context.Background(), 2002, "ua 9999"); got != "none" {
-		t.Fatalf("ua missing = %q", got)
+	if got := h.Handle(context.Background(), 2002, "u 9999"); got != "none" {
+		t.Fatalf("u missing = %q", got)
 	}
-	if got := h.Handle(context.Background(), 2002, "ua -100"); got != "none" {
-		t.Fatalf("ua negative = %q", got)
+	if got := h.Handle(context.Background(), 2002, "u -100"); got != "none" {
+		t.Fatalf("u negative = %q", got)
 	}
-	if got := h.Handle(context.Background(), 2002, "ua abc"); got != "err id" {
-		t.Fatalf("ua invalid = %q", got)
+	if got := h.Handle(context.Background(), 2002, "u abc"); got != "err id" {
+		t.Fatalf("u invalid = %q", got)
 	}
-	if got := h.Handle(context.Background(), 2002, "ua"); got != "err id" {
-		t.Fatalf("ua no arg = %q", got)
+	// Голый «u» — свой профиль: у 2002 привязки нет.
+	if got := h.Handle(context.Background(), 2002, "u"); got != "none" {
+		t.Fatalf("u self = %q", got)
 	}
 	_ = h.Handle(context.Background(), 3004, "l")
-	if got := h.Handle(context.Background(), 2002, "ua 3004"); got != "none" {
-		t.Fatalf("ua pending must stay hidden = %q", got)
+	if got := h.Handle(context.Background(), 2002, "u 3004"); got != "none" {
+		t.Fatalf("u pending must stay hidden = %q", got)
 	}
 }

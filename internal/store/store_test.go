@@ -2,7 +2,6 @@ package store
 
 import (
 	"bytes"
-	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,63 +11,6 @@ import (
 )
 
 const testPepper = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-
-// Старая схема держала UNIQUE на login_lower: миграция должна сохранить данные,
-// перевести их в шифрованную таблицу и разрешить несколько pending-заявок.
-func TestMigrateFromOldUniqueSchema(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "old.db")
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatalf("open old: %v", err)
-	}
-	if _, err := db.Exec(`CREATE TABLE users (
-		tg_id        INTEGER PRIMARY KEY,
-		login        TEXT    NOT NULL,
-		login_lower  TEXT    NOT NULL UNIQUE,
-		state        TEXT    NOT NULL,
-		device_code  TEXT    NOT NULL DEFAULT '',
-		code_expires INTEGER NOT NULL DEFAULT 0,
-		verified_at  INTEGER NOT NULL DEFAULT 0
-	)`); err != nil {
-		t.Fatalf("create old: %v", err)
-	}
-	if _, err := db.Exec(`INSERT INTO users (tg_id, login, login_lower, state, verified_at) VALUES (1001, 'tecxz5', 'tecxz5', 'verified', 1)`); err != nil {
-		t.Fatalf("seed old: %v", err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatalf("close old: %v", err)
-	}
-
-	st, err := Open(path, testPepper)
-	if err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	defer st.Close()
-
-	kept, err := st.Get(1001)
-	if err != nil || kept.Login != "tecxz5" || !kept.Verified() {
-		t.Fatalf("verified row lost: %+v %v", kept, err)
-	}
-
-	// Две заявки без логина не должны конфликтовать по уникальному индексу.
-	for _, tg := range []int64{2002, 3003} {
-		if err := st.StartPending(tg, "dev", "CODE", "https://github.com/login/device", 5, time.Minute); err != nil {
-			t.Fatalf("pending %d: %v", tg, err)
-		}
-	}
-
-	// Один GitHub-логин — одна запись: при подтверждении OAuth на новом TG-аккаунте
-	// старая привязка переносится (защита от «залипания» логина на удалённом TG).
-	if err := st.Activate(2002, "TECXZ5"); err != nil {
-		t.Fatalf("rebind login must succeed, got %v", err)
-	}
-	if _, err := st.Get(1001); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("old tg must be unbound, got %v", err)
-	}
-	if moved, err := st.Get(2002); err != nil || moved.Login != "TECXZ5" || !moved.Verified() {
-		t.Fatalf("new tg must own login: %+v %v", moved, err)
-	}
-}
 
 func TestActivateRebindsAndPreservesWakatime(t *testing.T) {
 	st, err := Open(filepath.Join(t.TempDir(), "rebind.db"), testPepper)
@@ -118,50 +60,23 @@ func TestActivateRebindsAndPreservesWakatime(t *testing.T) {
 	}
 }
 
-func TestMigratePlaintextPurgesSensitiveStringsAndRequiresPepper(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "plain.db")
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatalf("open plain: %v", err)
-	}
-	if _, err := db.Exec(`CREATE TABLE users (
-		tg_id         INTEGER PRIMARY KEY,
-		login         TEXT    NOT NULL DEFAULT '',
-		login_lower   TEXT    NOT NULL DEFAULT '',
-		state         TEXT    NOT NULL,
-		device_code   TEXT    NOT NULL DEFAULT '',
-		user_code     TEXT    NOT NULL DEFAULT '',
-		verify_uri    TEXT    NOT NULL DEFAULT '',
-		poll_interval INTEGER NOT NULL DEFAULT 0,
-		next_poll     INTEGER NOT NULL DEFAULT 0,
-		code_expires  INTEGER NOT NULL DEFAULT 0,
-		verified_at   INTEGER NOT NULL DEFAULT 0
-	)`); err != nil {
-		t.Fatalf("create: %v", err)
-	}
-	if _, err := db.Exec(`INSERT INTO users (tg_id, login, login_lower, state, verified_at) VALUES (1001, 'secret-gh-login', 'secret-gh-login', 'verified', 10)`); err != nil {
-		t.Fatalf("seed verified: %v", err)
-	}
-	if _, err := db.Exec(`INSERT INTO users (tg_id, state, device_code, user_code, code_expires) VALUES (2002, 'pending', 'dev-secret-999', 'USER-999', 9999999999)`); err != nil {
-		t.Fatalf("seed pending: %v", err)
-	}
-	_ = db.Close()
-
-	if _, err := Open(path, ""); !errors.Is(err, ErrPepperMissing) {
+func TestOpenRequiresPepper(t *testing.T) {
+	if _, err := Open(filepath.Join(t.TempDir(), "no-pepper.db"), "  "); !errors.Is(err, ErrPepperMissing) {
 		t.Fatalf("empty pepper must fail, got %v", err)
 	}
+}
 
+func TestSecretsAtRest(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secrets.db")
 	st, err := Open(path, testPepper)
 	if err != nil {
-		t.Fatalf("open encrypted: %v", err)
+		t.Fatalf("open: %v", err)
 	}
-	u1, err := st.Get(1001)
-	if err != nil || u1.Login != "secret-gh-login" || !u1.Verified() {
-		t.Fatalf("get verified: %+v %v", u1, err)
+	if err := st.StartPending(1001, "dev-secret-999", "USER-999", "https://github.com/login/device", 5, time.Minute); err != nil {
+		t.Fatalf("pending: %v", err)
 	}
-	u2, err := st.Get(2002)
-	if err != nil || u2.DeviceCode != "dev-secret-999" || u2.UserCode != "USER-999" {
-		t.Fatalf("get pending: %+v %v", u2, err)
+	if err := st.Activate(1001, "secret-gh-login"); err != nil {
+		t.Fatalf("activate: %v", err)
 	}
 	_ = st.Close()
 
@@ -175,6 +90,7 @@ func TestMigratePlaintextPurgesSensitiveStringsAndRequiresPepper(t *testing.T) {
 		}
 	}
 
+	// Другой перец даёт другие HMAC-ключи — запись не находится.
 	wrong, err := Open(path, "wrong-pepper")
 	if err != nil {
 		t.Fatalf("open wrong pepper: %v", err)
@@ -332,67 +248,6 @@ func TestSetWakatimeRebindsAndPreservesGitHub(t *testing.T) {
 	}
 	if u3, err := st.Get(3003); err != nil || u3.WakatimeID != wakaID {
 		t.Fatalf("3003 must own wakatime: %+v %v", u3, err)
-	}
-}
-
-func TestLegacyWakatimeBackfillAndTakeover(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "wk-legacy.db")
-	st, err := Open(path, testPepper)
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	const waka1 = "11111111-1111-1111-1111-111111111111"
-	const waka2 = "22222222-2222-2222-2222-222222222222"
-	if err := st.SetWakatime(1001, waka1); err != nil {
-		t.Fatalf("set 1001: %v", err)
-	}
-	if err := st.SetWakatime(1002, waka2); err != nil {
-		t.Fatalf("set 1002: %v", err)
-	}
-	_ = st.Close()
-
-	// Имитируем базу до появления колонки wakatime_hmac.
-	rawDB, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatalf("open raw: %v", err)
-	}
-	for _, stmt := range []string{
-		`DROP INDEX IF EXISTS users_wakatime_hmac_unique`,
-		`ALTER TABLE users DROP COLUMN wakatime_hmac`,
-	} {
-		if _, err := rawDB.Exec(stmt); err != nil {
-			t.Fatalf("%s: %v", stmt, err)
-		}
-	}
-	_ = rawDB.Close()
-
-	st, err = Open(path, testPepper)
-	if err != nil {
-		t.Fatalf("reopen migrated: %v", err)
-	}
-	defer st.Close()
-
-	// 1) Сначала читаем 1001: backfill проставляет wakatime_hmac, затем 2002 забирает UUID.
-	if u1, err := st.Get(1001); err != nil || u1.WakatimeID != waka1 {
-		t.Fatalf("get 1001: %+v %v", u1, err)
-	}
-	if err := st.SetWakatime(2002, waka1); err != nil {
-		t.Fatalf("rebind 2002: %v", err)
-	}
-	if _, err := st.Get(1001); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("1001 must be unbound after rebind, got %v", err)
-	}
-
-	// 2) 1002 ещё не читали (wakatime_hmac пустой), а 3003 уже привязал waka2:
-	// при последующем чтении 1002 устаревшая запись сама очищается.
-	if err := st.SetWakatime(3003, waka2); err != nil {
-		t.Fatalf("set 3003: %v", err)
-	}
-	if _, err := st.Get(1002); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("stale 1002 must be cleaned up on backfill conflict, got %v", err)
-	}
-	if u3, err := st.Get(3003); err != nil || u3.WakatimeID != waka2 {
-		t.Fatalf("3003 must keep waka2: %+v %v", u3, err)
 	}
 }
 
