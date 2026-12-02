@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -70,7 +69,7 @@ type currentUser struct {
 }
 
 // CurrentUserID возвращает UUID владельца API-ключа (GET /users/current).
-// Ключ уходит только в заголовке/параметре и нигде не попадает в логи и ошибки.
+// Ключ уходит только в заголовке Authorization и нигде не попадает в URL, логи и ошибки.
 func (c *Client) CurrentUserID(ctx context.Context, apiKey string) (string, error) {
 	raw := apiKey
 	apiKey = normalizeKey(apiKey)
@@ -80,30 +79,16 @@ func (c *Client) CurrentUserID(ctx context.Context, apiKey string) (string, erro
 		return "", ErrInvalidKey
 	}
 
-	// 1) Основной путь: HTTP Basic auth (формат из доков WakaTime).
-	id, status, body, err := c.getUsersCurrent(ctx, apiKey, false)
+	id, status, err := c.getUsersCurrent(ctx, apiKey)
 	if err != nil {
 		return "", err // rate limit, битый JSON, обрыв сети
 	}
 	if id != "" {
 		return id, nil
 	}
-	// Фолбэк имеет смысл только для отказа авторизации (401/403);
-	// прочие статусы — не проблема ключа.
-	if status != http.StatusUnauthorized && status != http.StatusForbidden {
-		return "", fmt.Errorf("wakatime: unexpected status %d", status)
-	}
-	// 2) Фолбэк: ключ query-параметром ?api_key= (тоже из доков).
-	// WakaTime мог отдать 401/403 на basic для write-only ключа.
-	slog.Info("wakatime basic auth failed", "status", status, "body", truncate(body))
-	id, status, body, err = c.getUsersCurrent(ctx, apiKey, true)
-	if err != nil {
-		return "", err
-	}
-	if id != "" {
-		return id, nil
-	}
-	slog.Info("wakatime api_key param failed", "status", status, "body", truncate(body))
+	// Никакого fallback с ?api_key=: ключ в query утекает в логи прокси и URL.
+	// Если WakaTime не принимает Basic — это ошибка ключа, а не повод светить его.
+	slog.Info("wakatime auth failed", "status", status)
 	switch {
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
 		return "", ErrInvalidKey
@@ -114,27 +99,21 @@ func (c *Client) CurrentUserID(ctx context.Context, apiKey string) (string, erro
 	}
 }
 
-// getUsersCurrent делает GET /users/current; apiKeyParam=true отправляет ключ
-// query-параметром вместо заголовка. Возвращает id (пустой при неудаче),
-// статус и тело ответа для диагностики.
-func (c *Client) getUsersCurrent(ctx context.Context, apiKey string, apiKeyParam bool) (id string, status int, body string, err error) {
+// getUsersCurrent делает GET /users/current с ключом только в Basic Authorization.
+// Возвращает id (пустой при неудаче) и HTTP-статус; тело ответа никуда не логируется.
+func (c *Client) getUsersCurrent(ctx context.Context, apiKey string) (id string, status int, err error) {
 	u := c.apiBase + "/users/current"
-	if apiKeyParam {
-		u += "?api_key=" + url.QueryEscape(apiKey)
-	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return "", 0, "", err
+		return "", 0, err
 	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "application/json")
-	if !apiKeyParam {
-		req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(apiKey)))
-	}
+	req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(apiKey)))
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", 0, "", err
+		return "", 0, err
 	}
 	defer resp.Body.Close()
 
@@ -143,26 +122,18 @@ func (c *Client) getUsersCurrent(ctx context.Context, apiKey string, apiKeyParam
 
 	switch {
 	case status == http.StatusTooManyRequests:
-		return "", status, string(raw), ErrRateLimit
+		return "", status, ErrRateLimit
 	case status != http.StatusOK:
-		return "", status, string(raw), nil
+		return "", status, nil
 	}
 
 	var out currentUser
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return "", status, string(raw), ErrBadResponse
+		return "", status, ErrBadResponse
 	}
 	id = strings.ToLower(strings.TrimSpace(out.Data.ID))
 	if !uuidRe.MatchString(id) {
-		return "", status, string(raw), ErrBadResponse
+		return "", status, ErrBadResponse
 	}
-	return id, status, string(raw), nil
-}
-
-func truncate(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) > 200 {
-		return s[:200]
-	}
-	return s
+	return id, status, nil
 }
