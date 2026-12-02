@@ -309,7 +309,7 @@ func TestCodeAnswerKeepsGitHubURL(t *testing.T) {
 	}
 }
 
-func TestLookupRateLimitReturnsNone(t *testing.T) {
+func TestLookupRateLimit(t *testing.T) {
 	h, gh := newHandler(t)
 	_ = h.Handle(context.Background(), 1001, "l")
 	gh.poll = "tecxz5"
@@ -321,20 +321,26 @@ func TestLookupRateLimitReturnsNone(t *testing.T) {
 			t.Fatalf("lookup #%d = %q, want %q", i, got, want)
 		}
 	}
-	// Превышение лимита в минуту маскируется под "none".
+	// Превышение лимита на чужой профиль маскируется под "none".
 	if got := h.Handle(context.Background(), 2002, "u 1001"); got != "none" {
 		t.Fatalf("over minute limit = %q, want none", got)
 	}
-	// Свой id лимитом не режется: клиент опрашивает его в цикле привязки.
-	for i := 0; i < lookupPerMin+5; i++ {
+	// Свой профиль — отдельный порог 20/мин; один self-запрос уже был выше.
+	for i := 0; i < selfLookupPerMin-1; i++ {
 		if got := h.Handle(context.Background(), 1001, "u 1001"); got != want {
 			t.Fatalf("self lookup #%d = %q, want %q", i, got, want)
 		}
+	}
+	if got := h.Handle(context.Background(), 1001, "u 1001"); got != "err ratelimit" {
+		t.Fatalf("self over limit = %q, want err ratelimit", got)
 	}
 	// Через минуту лимит восстанавливается.
 	gh.now = gh.now.Add(61 * time.Second)
 	if got := h.Handle(context.Background(), 2002, "u 1001"); got != want {
 		t.Fatalf("after minute reset = %q, want %q", got, want)
+	}
+	if got := h.Handle(context.Background(), 1001, "u 1001"); got != want {
+		t.Fatalf("self after minute reset = %q, want %q", got, want)
 	}
 
 	// Суточный лимит уникальных целей.
@@ -362,12 +368,12 @@ func TestPrefsSyncSetAndGet(t *testing.T) {
 		t.Fatalf("missing prefs arg: %q", got)
 	}
 
-	got := h.Handle(context.Background(), 1001, "p waka=heatmap;wk_view=large;order=wakatime_first;gh_view=compact;hide=1 1732460000123")
-	want := "prefs order=wakatime_first;waka=heatmap;gh_view=compact;wk_view=large;hide=1"
+	got := h.Handle(context.Background(), 1001, "p waka=heatmap;wk_view=large;gh_palette=mono;wk_palette=service;order=wakatime_first;gh_view=compact;hide=1 1732460000123")
+	want := "prefs order=wakatime_first;waka=heatmap;gh_view=compact;wk_view=large;gh_palette=mono;wk_palette=service;hide=1"
 	if got != want {
 		t.Fatalf("p = %q, want %q", got, want)
 	}
-	info := "info prefs=order=wakatime_first;waka=heatmap;gh_view=compact;wk_view=large;hide=1"
+	info := "info prefs=order=wakatime_first;waka=heatmap;gh_view=compact;wk_view=large;gh_palette=mono;wk_palette=service;hide=1"
 	if got := h.Handle(context.Background(), 2002, "u 1001 1732460000124"); got != info {
 		t.Fatalf("u stranger = %q, want %q", got, info)
 	}
@@ -433,11 +439,14 @@ func TestLookupSelfWithoutID(t *testing.T) {
 	if got := h.Handle(context.Background(), 2002, "u 1001"); got != "info gh=tecxz5" {
 		t.Fatalf("foreign: %q", got)
 	}
-	// Свой профиль — без rate limit, и в короткой форме тоже.
-	for i := 0; i < lookupPerMin+5; i++ {
+	// Свой профиль лимитируется отдельно — 20/мин; четыре запроса уже прошли.
+	for i := 0; i < selfLookupPerMin-4; i++ {
 		if got := h.Handle(context.Background(), 1001, "u"); got != "info gh=tecxz5" {
 			t.Fatalf("self lookup #%d = %q", i, got)
 		}
+	}
+	if got := h.Handle(context.Background(), 1001, "u"); got != "err ratelimit" {
+		t.Fatalf("self over limit = %q", got)
 	}
 	if got := h.Handle(context.Background(), 2002, "u abc"); got != "err id" {
 		t.Fatalf("bad id: %q", got)

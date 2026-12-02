@@ -21,8 +21,9 @@ import (
 const (
 	PendingTTL         = 15 * time.Minute
 	lookupPerMin       = 30
+	selfLookupPerMin   = 20
 	lookupUniquePerDay = 200
-	linkPerMin         = 10
+	linkPerMin         = 20
 	maxRateEntries     = 10_000
 )
 
@@ -41,6 +42,7 @@ type Wakatime interface {
 type userRate struct {
 	minStart   time.Time
 	minLookups int
+	minSelf    int
 	minLinks   int
 	dayStart   time.Time
 	dayTargets map[int64]struct{}
@@ -83,6 +85,7 @@ func (rl *rateLimiter) entryLocked(from int64, now time.Time) *userRate {
 	if now.Sub(u.minStart) >= time.Minute {
 		u.minStart = now
 		u.minLookups = 0
+		u.minSelf = 0
 		u.minLinks = 0
 	}
 	if now.Sub(u.dayStart) >= 24*time.Hour {
@@ -106,6 +109,19 @@ func (rl *rateLimiter) allowLookup(from, target int64, now time.Time) bool {
 		u.dayTargets[target] = struct{}{}
 	}
 	u.minLookups++
+	return true
+}
+
+// allowSelfLookup — отдельный счётчик для своего профиля: клиент опрашивает
+// его каждые 5 секунд при привязке, и чужие просмотры не должны съедать этот лимит.
+func (rl *rateLimiter) allowSelfLookup(from int64, now time.Time) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	u := rl.entryLocked(from, now)
+	if u.minSelf >= selfLookupPerMin {
+		return false
+	}
+	u.minSelf++
 	return true
 }
 
@@ -331,8 +347,9 @@ func (h *Handler) advancePending(ctx context.Context, from int64, current store.
 }
 
 // LookupAll — «u [id]»: профиль одной строкой, «info gh=… wk=… prefs=…»,
-// пустые поля не печатаются. Без id — свой, с id — чужой (с rate limit).
-// Свой профиль лимитом не режется и двигает device flow: pending/err,
+// пустые поля не печатаются. Без id — свой, с id — чужой. Чужой режется
+// 30/мин и 200 id/сутки и на превышении молчит (none); свой — 20/мин и
+// отвечает err ratelimit. Свой профиль двигает device flow: pending/err,
 // после подтверждения — сразу info.
 func (h *Handler) LookupAll(ctx context.Context, from int64, raw string) string {
 	id, err := strconv.ParseInt(strings.TrimPrefix(raw, "@"), 10, 64)
@@ -344,8 +361,12 @@ func (h *Handler) LookupAll(ctx context.Context, from int64, raw string) string 
 		return "none"
 	}
 	self := from == id
-	if !self && !h.limiter.allowLookup(from, id, h.Now()) {
-		// При превышении лимита отвечаем none, чтобы не подсвечивать скрейперам факт ограничения.
+	if self {
+		if !h.limiter.allowSelfLookup(from, h.Now()) {
+			return "err ratelimit"
+		}
+	} else if !h.limiter.allowLookup(from, id, h.Now()) {
+		// Чужой профиль маскируем под none, чтобы не подсвечивать лимит скрейперам.
 		return "none"
 	}
 	user, err := h.Store.Get(id)
@@ -409,21 +430,26 @@ func (h *Handler) UnlinkWakatime(from int64) string {
 }
 
 // normalizePrefs проверяет и канонизирует строку кастомизации профиля:
-// «order=...;waka=...;gh_view=...;wk_view=...;hide=...» (без пробелов, только известные значения).
+// «order=...;waka=...;gh_view=...;wk_view=...;gh_palette=...;wk_palette=...;palette=...;hide=...»
+// (без пробелов, только известные значения). palette — старый общий ключ.
 func normalizePrefs(raw string) (string, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || len(raw) > 256 {
 		return "", false
 	}
 	viewAllowed := map[string]bool{"auto": true, "large": true, "compact": true, "full": true}
+	paletteAllowed := map[string]bool{"theme": true, "mono": true, "service": true, "music": true, "profile": true}
 	allowed := map[string]map[string]bool{
-		"order":   {"github_first": true, "wakatime_first": true},
-		"waka":    {"both": true, "heatmap": true, "stats": true},
-		"gh_view": viewAllowed,
-		"wk_view": viewAllowed,
-		"hide":    {"0": true, "1": true},
+		"order":      {"github_first": true, "wakatime_first": true},
+		"waka":       {"both": true, "heatmap": true, "stats": true},
+		"gh_view":    viewAllowed,
+		"wk_view":    viewAllowed,
+		"gh_palette": paletteAllowed,
+		"wk_palette": paletteAllowed,
+		"palette":    paletteAllowed,
+		"hide":       {"0": true, "1": true},
 	}
-	parsed := make(map[string]string, 5)
+	parsed := make(map[string]string, 6)
 	for _, part := range strings.Split(raw, ";") {
 		if part == "" {
 			continue
@@ -444,7 +470,7 @@ func normalizePrefs(raw string) (string, bool) {
 		return "", false
 	}
 	var out []string
-	for _, k := range []string{"order", "waka", "gh_view", "wk_view", "hide"} {
+	for _, k := range []string{"order", "waka", "gh_view", "wk_view", "gh_palette", "wk_palette", "palette", "hide"} {
 		if v, ok := parsed[k]; ok {
 			out = append(out, k+"="+v)
 		}
