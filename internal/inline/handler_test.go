@@ -387,6 +387,22 @@ func TestPrefsSyncSetAndGet(t *testing.T) {
 
 // «p -» сбрасывает кастомизацию: prefs пропадают из ответа, а prefs-only
 // запись удаляется из базы целиком.
+func TestPrefsRepeatedSameValueDoesNotConsumeRateLimit(t *testing.T) {
+	h, _ := newHandler(t)
+	const stable = "hide=1"
+	if got := h.Handle(context.Background(), 1001, "p "+stable); got != "prefs "+stable {
+		t.Fatalf("first set: %q", got)
+	}
+	for i := 0; i < linkPerMin; i++ {
+		if got := h.Handle(context.Background(), 1001, "p "+stable); got != "prefs "+stable {
+			t.Fatalf("repeat #%d: %q", i, got)
+		}
+	}
+	if got := h.Handle(context.Background(), 1001, "p order=wakatime_first"); got != "prefs order=wakatime_first" {
+		t.Fatalf("changed value after repeats: %q", got)
+	}
+}
+
 func TestPrefsReset(t *testing.T) {
 	h, _ := newHandler(t)
 	if got := h.Handle(context.Background(), 1001, "p hide=1"); got != "prefs hide=1" {

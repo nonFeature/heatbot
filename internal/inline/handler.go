@@ -486,6 +486,10 @@ func (h *Handler) SetPrefs(from int64, raw string) string {
 		return "err id"
 	}
 	if strings.TrimSpace(raw) == "-" {
+		current, err := h.Store.Get(from)
+		if errors.Is(err, store.ErrNotFound) || (err == nil && current.Prefs == "") {
+			return "prefs -"
+		}
 		if !h.limiter.allowLink(from, h.Now()) {
 			return "err ratelimit"
 		}
@@ -497,6 +501,10 @@ func (h *Handler) SetPrefs(from int64, raw string) string {
 	canonical, ok := normalizePrefs(raw)
 	if !ok {
 		return "err prefs"
+	}
+	current, err := h.Store.Get(from)
+	if err == nil && current.Prefs == canonical {
+		return "prefs " + canonical
 	}
 	if !h.limiter.allowLink(from, h.Now()) {
 		return "err ratelimit"
