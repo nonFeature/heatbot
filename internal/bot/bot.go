@@ -16,6 +16,7 @@ import (
 	"github.com/mymmrac/telego/telegoapi"
 
 	"github.com/tecxz5/gh-heatmap-backend/internal/config"
+	"github.com/tecxz5/gh-heatmap-backend/internal/inline"
 )
 
 const (
@@ -198,6 +199,10 @@ func (b *Bot) answer(ctx context.Context, q *telego.InlineQuery) {
 	cmd := commandTag(q.Query)
 	text := b.h.Handle(ctx, q.From.ID, q.Query)
 	ms := time.Since(started).Milliseconds()
+	if text == inline.SilentTimeout {
+		b.log.Info("inline", "cmd", cmd, "outcome", "silent_timeout", "ms", ms)
+		return
+	}
 	if text == "" {
 		// Пустое поле: отвечаем пустой выдачей, без карточки-подсказки.
 		b.log.Info("inline", "cmd", cmd, "outcome", "empty", "ms", ms)

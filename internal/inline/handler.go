@@ -4,6 +4,7 @@ package inline
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -19,13 +20,22 @@ import (
 )
 
 const (
-	PendingTTL         = 15 * time.Minute
-	lookupPerMin       = 30
-	selfLookupPerMin   = 20
-	lookupUniquePerDay = 200
-	linkPerMin         = 20
-	maxRateEntries     = 10_000
+	PendingTTL     = 15 * time.Minute
+	maxRateEntries = 10_000
+	publicMemoTTL  = 5 * time.Second
 )
+
+const SilentTimeout = "\x00silent_timeout"
+
+type RateConfig struct {
+	LookupPerMin       int
+	SelfLookupPerMin   int
+	UniqueLookupPerDay int
+	LinkPerMin         int
+	SilentBanAfter     int
+	SilentBanWindowSec int
+	SilentBanSec       int
+}
 
 var loginRe = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`)
 
@@ -50,8 +60,50 @@ type userRate struct {
 }
 
 type rateLimiter struct {
-	mu    sync.Mutex
-	users map[int64]*userRate
+	mu     sync.Mutex
+	users  map[int64]*userRate
+	limits RateConfig
+	abuse  map[int64]*abuseState
+}
+
+type abuseState struct {
+	started    time.Time
+	violations int
+	bannedTill time.Time
+}
+
+func (rl *rateLimiter) banned(from int64, now time.Time) bool {
+	if rl.limits.SilentBanAfter == 0 {
+		return false
+	}
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	state := rl.abuse[from]
+	return state != nil && now.Before(state.bannedTill)
+}
+
+func (rl *rateLimiter) violation(from int64, now time.Time) bool {
+	if rl.limits.SilentBanAfter == 0 {
+		return false
+	}
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	if rl.abuse == nil {
+		rl.abuse = make(map[int64]*abuseState)
+	}
+	state := rl.abuse[from]
+	window := time.Duration(rl.limits.SilentBanWindowSec) * time.Second
+	if state == nil || !now.Before(state.started.Add(window)) {
+		state = &abuseState{started: now}
+		rl.abuse[from] = state
+	}
+	state.violations++
+	if state.violations >= rl.limits.SilentBanAfter {
+		state.bannedTill = now.Add(time.Duration(rl.limits.SilentBanSec) * time.Second)
+		state.violations = 0
+		return true
+	}
+	return false
 }
 
 func (rl *rateLimiter) entryLocked(from int64, now time.Time) *userRate {
@@ -96,17 +148,22 @@ func (rl *rateLimiter) entryLocked(from int64, now time.Time) *userRate {
 }
 
 func (rl *rateLimiter) allowLookup(from, target int64, now time.Time) bool {
+	if rl.limits.LookupPerMin == 0 && rl.limits.UniqueLookupPerDay == 0 {
+		return true
+	}
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	u := rl.entryLocked(from, now)
-	if u.minLookups >= lookupPerMin {
+	if rl.limits.LookupPerMin > 0 && u.minLookups >= rl.limits.LookupPerMin {
 		return false
 	}
-	if _, seen := u.dayTargets[target]; !seen {
-		if len(u.dayTargets) >= lookupUniquePerDay {
-			return false
+	if rl.limits.UniqueLookupPerDay > 0 {
+		if _, seen := u.dayTargets[target]; !seen {
+			if len(u.dayTargets) >= rl.limits.UniqueLookupPerDay {
+				return false
+			}
+			u.dayTargets[target] = struct{}{}
 		}
-		u.dayTargets[target] = struct{}{}
 	}
 	u.minLookups++
 	return true
@@ -115,10 +172,13 @@ func (rl *rateLimiter) allowLookup(from, target int64, now time.Time) bool {
 // allowSelfLookup — отдельный счётчик для своего профиля: клиент опрашивает
 // его каждые 5 секунд при привязке, и чужие просмотры не должны съедать этот лимит.
 func (rl *rateLimiter) allowSelfLookup(from int64, now time.Time) bool {
+	if rl.limits.SelfLookupPerMin == 0 {
+		return true
+	}
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	u := rl.entryLocked(from, now)
-	if u.minSelf >= selfLookupPerMin {
+	if u.minSelf >= rl.limits.SelfLookupPerMin {
 		return false
 	}
 	u.minSelf++
@@ -126,14 +186,68 @@ func (rl *rateLimiter) allowSelfLookup(from int64, now time.Time) bool {
 }
 
 func (rl *rateLimiter) allowLink(from int64, now time.Time) bool {
+	if rl.limits.LinkPerMin == 0 {
+		return true
+	}
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	u := rl.entryLocked(from, now)
-	if u.minLinks >= linkPerMin {
+	if u.minLinks >= rl.limits.LinkPerMin {
 		return false
 	}
 	u.minLinks++
 	return true
+}
+
+type mutationMemoKey struct {
+	from int64
+	op   string
+	arg  string
+}
+
+type mutationMemoEntry struct {
+	response string
+	expires  time.Time
+}
+
+type mutationMemo struct {
+	mu    sync.Mutex
+	items map[mutationMemoKey]mutationMemoEntry
+}
+
+const mutationMemoTTL = 5 * time.Second
+
+func (m *mutationMemo) get(key mutationMemoKey, now time.Time) (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.items[key]
+	if !ok {
+		return "", false
+	}
+	if !now.Before(entry.expires) {
+		delete(m.items, key)
+		return "", false
+	}
+	return entry.response, true
+}
+
+func (m *mutationMemo) put(key mutationMemoKey, response string, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.items == nil {
+		m.items = make(map[mutationMemoKey]mutationMemoEntry)
+	}
+	m.items[key] = mutationMemoEntry{response: response, expires: now.Add(mutationMemoTTL)}
+}
+
+func (m *mutationMemo) clear(from int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key := range m.items {
+		if key.from == from {
+			delete(m.items, key)
+		}
+	}
 }
 
 type Handler struct {
@@ -144,6 +258,62 @@ type Handler struct {
 	Now      func() time.Time
 	Log      *slog.Logger
 	limiter  rateLimiter
+	memo     mutationMemo
+	public   publicMemo
+}
+
+type publicMemoEntry struct {
+	response string
+	expires  time.Time
+}
+
+type publicMemo struct {
+	mu    sync.Mutex
+	items map[int64]publicMemoEntry
+}
+
+func (m *publicMemo) get(id int64, now time.Time) (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.items[id]
+	if !ok {
+		return "", false
+	}
+	if !now.Before(entry.expires) {
+		delete(m.items, id)
+		return "", false
+	}
+	return entry.response, true
+}
+
+func (m *publicMemo) put(id int64, response string, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.items == nil {
+		m.items = make(map[int64]publicMemoEntry)
+	}
+	m.items[id] = publicMemoEntry{response: response, expires: now.Add(publicMemoTTL)}
+}
+
+func (m *publicMemo) clear(id int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.items, id)
+}
+
+func (h *Handler) now() time.Time {
+	if h.Now != nil {
+		return h.Now()
+	}
+	return time.Now()
+}
+
+func (h *Handler) memoGet(from int64, op, arg string) (string, bool) {
+	return h.memo.get(mutationMemoKey{from: from, op: op, arg: arg}, h.now())
+}
+
+func (h *Handler) memoPut(from int64, op, arg, response string) {
+	h.memo.put(mutationMemoKey{from: from, op: op, arg: arg}, response, h.now())
 }
 
 // answerCode превращает ошибку GitHub в код протокола и пишет причину в лог.
@@ -157,12 +327,22 @@ func (h *Handler) answerCode(step string, err error) string {
 	return "err github"
 }
 
-func New(st *store.Store, gh GitHub, clientID string) *Handler {
-	return &Handler{Store: st, GitHub: gh, ClientID: clientID, Now: time.Now}
+func New(st *store.Store, gh GitHub, clientID string, limits RateConfig) *Handler {
+	return &Handler{Store: st, GitHub: gh, ClientID: clientID, Now: time.Now, limiter: rateLimiter{limits: limits}}
+}
+
+func (h *Handler) limited(from int64, response string) string {
+	if h.limiter.violation(from, h.now()) {
+		return SilentTimeout
+	}
+	return response
 }
 
 // Handle — точка входа: query из inline-запроса, from — автор запроса.
 func (h *Handler) Handle(ctx context.Context, from int64, query string) string {
+	if h.limiter.banned(from, h.now()) {
+		return SilentTimeout
+	}
 	fields := strings.Fields(strings.TrimSpace(query))
 	if len(fields) == 0 {
 		// Пустой инлайн-запрос: никаких подсказок в списке, просто пустая выдача.
@@ -204,6 +384,9 @@ func (h *Handler) Handle(ctx context.Context, from int64, query string) string {
 // Link — «l»: заявка + код device flow для автора запроса. Логин не спрашиваем:
 // OAuth-приложение само вернёт его из GET /user после подтверждения кода.
 func (h *Handler) Link(ctx context.Context, from int64) string {
+	if response, ok := h.memoGet(from, "l", ""); ok {
+		return response
+	}
 	if h.ClientID == "" {
 		return "err disabled"
 	}
@@ -217,7 +400,7 @@ func (h *Handler) Link(ctx context.Context, from int64) string {
 		return codeAnswer(current.UserCode, current.VerifyURI)
 	}
 	if !h.limiter.allowLink(from, h.Now()) {
-		return "err ratelimit"
+		return h.limited(from, "err ratelimit")
 	}
 
 	dev, err := h.GitHub.StartDeviceFlow(ctx, h.ClientID)
@@ -232,10 +415,14 @@ func (h *Handler) Link(ctx context.Context, from int64) string {
 	if err := h.Store.StartPending(from, dev.DeviceCode, dev.UserCode, uri, interval, PendingTTL); err != nil {
 		return "err db"
 	}
+	h.memo.clear(from)
+	h.public.clear(from)
 	if h.Log != nil {
 		h.Log.Info("oauth start", "expires_min", int64(PendingTTL/time.Minute))
 	}
-	return codeAnswer(dev.UserCode, uri)
+	response := codeAnswer(dev.UserCode, uri)
+	h.memoPut(from, "l", "", response)
+	return response
 }
 
 // codeAnswer — формат ответа: код и ссылка на страницу ввода, как её отдал GitHub.
@@ -254,8 +441,12 @@ func (h *Handler) LinkWakatime(ctx context.Context, from int64, key string) stri
 	if key == "" {
 		return "err token"
 	}
+	keyHash := fmt.Sprintf("%x", sha256.Sum256([]byte(key)))
+	if response, ok := h.memoGet(from, "w", keyHash); ok {
+		return response
+	}
 	if !h.limiter.allowLink(from, h.Now()) {
-		return "err ratelimit"
+		return h.limited(from, "err ratelimit")
 	}
 	if h.Wakatime == nil {
 		return "err disabled"
@@ -274,7 +465,11 @@ func (h *Handler) LinkWakatime(ctx context.Context, from int64, key string) stri
 	if err := h.Store.SetWakatime(from, id); err != nil {
 		return "err db"
 	}
-	return "wakatime " + id
+	h.memo.clear(from)
+	h.public.clear(from)
+	response := "wakatime " + id
+	h.memoPut(from, "w", id, response)
+	return response
 }
 
 // pendingAnswer — «pending <минут до истечения кода>».
@@ -363,13 +558,26 @@ func (h *Handler) LookupAll(ctx context.Context, from int64, raw string) string 
 	self := from == id
 	if self {
 		if !h.limiter.allowSelfLookup(from, h.Now()) {
-			return "err ratelimit"
+			return h.limited(from, "err ratelimit")
 		}
 	} else if !h.limiter.allowLookup(from, id, h.Now()) {
 		// Чужой профиль маскируем под none, чтобы не подсвечивать лимит скрейперам.
+		if h.limiter.violation(from, h.now()) {
+			return SilentTimeout
+		}
 		return "none"
 	}
-	user, err := h.Store.Get(id)
+	if !self {
+		if response, ok := h.public.get(id, h.now()); ok {
+			return response
+		}
+	}
+	var user store.User
+	if self {
+		user, err = h.Store.Get(id)
+	} else {
+		user, err = h.Store.GetPublic(id)
+	}
 	if self && err == nil && user.State == store.StatePending && user.DeviceCode != "" {
 		answer, activated := h.advancePending(ctx, id, user)
 		if !activated {
@@ -391,7 +599,11 @@ func (h *Handler) LookupAll(ctx context.Context, from int64, raw string) string 
 	if user.Prefs != "" {
 		prefs = user.Prefs
 	}
-	return formatInfo(login, waka, prefs)
+	response := formatInfo(login, waka, prefs)
+	if !self {
+		h.public.put(id, response, h.now())
+	}
+	return response
 }
 
 // formatInfo — только непустые поля с ключами: парсер не сдвинется,
@@ -415,17 +627,58 @@ func formatInfo(login, waka, prefs string) string {
 
 // Unlink — «d»: снимает GitHub, WakaTime не трогает.
 func (h *Handler) Unlink(from int64) string {
+	if response, ok := h.memoGet(from, "d", ""); ok {
+		return response
+	}
+	current, err := h.Store.Get(from)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && current.Login == "") {
+		response := "err none"
+		h.memoPut(from, "d", "", response)
+		return response
+	}
+	if err != nil {
+		return "err db"
+	}
+	if !h.limiter.allowLink(from, h.Now()) {
+		return h.limited(from, "err ratelimit")
+	}
 	if err := h.Store.UnlinkGitHub(from); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			response := "err none"
+			h.memoPut(from, "d", "", response)
+			return response
+		}
 		return "err none"
 	}
+	h.memo.clear(from)
+	h.public.clear(from)
+	h.memoPut(from, "d", "", "deleted")
 	return "deleted"
 }
 
 // UnlinkWakatime — «dw»: снимает WakaTime, GitHub не трогает.
 func (h *Handler) UnlinkWakatime(from int64) string {
+	if response, ok := h.memoGet(from, "dw", ""); ok {
+		return response
+	}
+	current, err := h.Store.Get(from)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && current.WakatimeID == "") {
+		response := "err none"
+		h.memoPut(from, "dw", "", response)
+		return response
+	}
+	if err != nil {
+		return "err db"
+	}
+	if !h.limiter.allowLink(from, h.Now()) {
+		return h.limited(from, "err ratelimit")
+	}
 	if err := h.Store.UnlinkWakatime(from); err != nil {
 		return "err none"
 	}
+	h.memo.clear(from)
+	h.public.clear(from)
+	h.memoPut(from, "dw", "", "deleted")
 	return "deleted"
 }
 
@@ -486,9 +739,14 @@ func (h *Handler) SetPrefs(from int64, raw string) string {
 		return "err id"
 	}
 	if strings.TrimSpace(raw) == "-" {
+		if response, ok := h.memoGet(from, "p", "-"); ok {
+			return response
+		}
 		current, err := h.Store.Get(from)
 		if errors.Is(err, store.ErrNotFound) || (err == nil && current.Prefs == "") {
-			return "prefs -"
+			response := "prefs -"
+			h.memoPut(from, "p", "-", response)
+			return response
 		}
 		if !h.limiter.allowLink(from, h.Now()) {
 			return "err ratelimit"
@@ -496,21 +754,34 @@ func (h *Handler) SetPrefs(from int64, raw string) string {
 		if err := h.Store.SetPrefs(from, ""); err != nil {
 			return "err db"
 		}
-		return "prefs -"
+		h.memo.clear(from)
+		h.public.clear(from)
+		response := "prefs -"
+		h.memoPut(from, "p", "-", response)
+		return response
 	}
 	canonical, ok := normalizePrefs(raw)
 	if !ok {
 		return "err prefs"
 	}
+	if response, ok := h.memoGet(from, "p", canonical); ok {
+		return response
+	}
 	current, err := h.Store.Get(from)
 	if err == nil && current.Prefs == canonical {
-		return "prefs " + canonical
+		response := "prefs " + canonical
+		h.memoPut(from, "p", canonical, response)
+		return response
 	}
 	if !h.limiter.allowLink(from, h.Now()) {
-		return "err ratelimit"
+		return h.limited(from, "err ratelimit")
 	}
 	if err := h.Store.SetPrefs(from, canonical); err != nil {
 		return "err db"
 	}
-	return "prefs " + canonical
+	h.memo.clear(from)
+	h.public.clear(from)
+	response := "prefs " + canonical
+	h.memoPut(from, "p", canonical, response)
+	return response
 }

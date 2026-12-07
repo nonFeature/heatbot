@@ -101,6 +101,24 @@ func TestSecretsAtRest(t *testing.T) {
 	}
 }
 
+func TestGetPublicOmitsDeviceFlowFields(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "public.db"), testPepper)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	if err := st.StartPending(1001, "device", "code", "https://github.com/login/device", 5, time.Minute); err != nil {
+		t.Fatalf("pending: %v", err)
+	}
+	public, err := st.GetPublic(1001)
+	if err != nil {
+		t.Fatalf("public: %v", err)
+	}
+	if public.DeviceCode != "" || public.UserCode != "" || public.VerifyURI != "" {
+		t.Fatalf("public read exposed device fields: %+v", public)
+	}
+}
+
 func TestCleanupExpired(t *testing.T) {
 	st, err := Open(filepath.Join(t.TempDir(), "cleanup.db"), testPepper)
 	if err != nil {

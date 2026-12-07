@@ -227,6 +227,33 @@ func (s *Store) Get(tgID int64) (User, error) {
 	return u, nil
 }
 
+// GetPublic читает только поля, нужные для просмотра профиля.
+func (s *Store) GetPublic(tgID int64) (User, error) {
+	var u User
+	var loginEnc, wkEnc, prefsEnc []byte
+	err := s.db.QueryRow(
+		`SELECT login_enc, state, wakatime_enc, prefs_enc FROM users WHERE tg_hmac = ?`,
+		s.tgHMAC(tgID),
+	).Scan(&loginEnc, &u.State, &wkEnc, &prefsEnc)
+	if errors.Is(err, sql.ErrNoRows) {
+		return User{}, ErrNotFound
+	}
+	if err != nil {
+		return User{}, err
+	}
+	u.TGID = tgID
+	if u.Login, err = s.open(tgID, loginEnc); err != nil {
+		return User{}, err
+	}
+	if u.WakatimeID, err = s.open(tgID, wkEnc); err != nil {
+		return User{}, err
+	}
+	if u.Prefs, err = s.open(tgID, prefsEnc); err != nil {
+		return User{}, err
+	}
+	return u, nil
+}
+
 // StartPending записывает заявку с кодом device flow в шифрованном виде.
 // WakaTime UUID при этом не трогается.
 func (s *Store) StartPending(tgID int64, deviceCode, userCode, verifyURI string, interval int64, ttl time.Duration) error {

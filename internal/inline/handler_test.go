@@ -43,7 +43,15 @@ func newHandler(t *testing.T) (*Handler, *fakeGitHub) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	gh := &fakeGitHub{now: time.Now()}
-	h := New(st, gh, "client-id")
+	h := New(st, gh, "client-id", RateConfig{
+		LookupPerMin:       50,
+		SelfLookupPerMin:   40,
+		UniqueLookupPerDay: 300,
+		LinkPerMin:         40,
+		SilentBanAfter:     0,
+		SilentBanWindowSec: 0,
+		SilentBanSec:       0,
+	})
 	h.Now = func() time.Time { return gh.now }
 	return h, gh
 }
@@ -316,7 +324,7 @@ func TestLookupRateLimit(t *testing.T) {
 	_ = h.Handle(context.Background(), 1001, "u 1001")
 
 	const want = "info gh=tecxz5"
-	for i := 0; i < lookupPerMin; i++ {
+	for i := 0; i < h.limiter.limits.LookupPerMin; i++ {
 		if got := h.Handle(context.Background(), 2002, "u 1001"); got != want {
 			t.Fatalf("lookup #%d = %q, want %q", i, got, want)
 		}
@@ -325,8 +333,8 @@ func TestLookupRateLimit(t *testing.T) {
 	if got := h.Handle(context.Background(), 2002, "u 1001"); got != "none" {
 		t.Fatalf("over minute limit = %q, want none", got)
 	}
-	// Свой профиль — отдельный порог 20/мин; один self-запрос уже был выше.
-	for i := 0; i < selfLookupPerMin-1; i++ {
+	// Свой профиль использует отдельный счётчик.
+	for i := 0; i < h.limiter.limits.SelfLookupPerMin-1; i++ {
 		if got := h.Handle(context.Background(), 1001, "u 1001"); got != want {
 			t.Fatalf("self lookup #%d = %q, want %q", i, got, want)
 		}
@@ -344,8 +352,8 @@ func TestLookupRateLimit(t *testing.T) {
 	}
 
 	// Суточный лимит уникальных целей.
-	for i := 1; i < lookupUniquePerDay; i++ {
-		if i%lookupPerMin == 0 {
+	for i := 1; i < h.limiter.limits.UniqueLookupPerDay; i++ {
+		if i%h.limiter.limits.LookupPerMin == 0 {
 			gh.now = gh.now.Add(61 * time.Second)
 		}
 		_ = h.Handle(context.Background(), 2002, fmt.Sprintf("u %d", 50000+i))
@@ -393,13 +401,118 @@ func TestPrefsRepeatedSameValueDoesNotConsumeRateLimit(t *testing.T) {
 	if got := h.Handle(context.Background(), 1001, "p "+stable); got != "prefs "+stable {
 		t.Fatalf("first set: %q", got)
 	}
-	for i := 0; i < linkPerMin; i++ {
+	for i := 0; i < h.limiter.limits.LinkPerMin; i++ {
 		if got := h.Handle(context.Background(), 1001, "p "+stable); got != "prefs "+stable {
 			t.Fatalf("repeat #%d: %q", i, got)
 		}
 	}
 	if got := h.Handle(context.Background(), 1001, "p order=wakatime_first"); got != "prefs order=wakatime_first" {
 		t.Fatalf("changed value after repeats: %q", got)
+	}
+}
+
+func TestConfiguredLinkLimitAppliesToPrefs(t *testing.T) {
+	h, _ := newHandler(t)
+	h.limiter.limits = RateConfig{
+		LookupPerMin:       4,
+		SelfLookupPerMin:   3,
+		UniqueLookupPerDay: 5,
+		LinkPerMin:         1,
+	}
+	if got := h.Handle(context.Background(), 1001, "p hide=1"); got != "prefs hide=1" {
+		t.Fatalf("first prefs: %q", got)
+	}
+	if got := h.Handle(context.Background(), 1001, "p order=wakatime_first"); got != "err ratelimit" {
+		t.Fatalf("second changed prefs = %q, want err ratelimit", got)
+	}
+}
+
+func TestSilentBanReturnsTimeoutAfterViolations(t *testing.T) {
+	h, gh := newHandler(t)
+	h.limiter.limits.SelfLookupPerMin = 1
+	h.limiter.limits.SilentBanAfter = 2
+	h.limiter.limits.SilentBanWindowSec = 60
+	h.limiter.limits.SilentBanSec = 300
+	if err := h.Store.StartPending(1001, "dev", "code", "https://github.com/login/device", 5, time.Minute); err != nil {
+		t.Fatalf("pending: %v", err)
+	}
+	if err := h.Store.Activate(1001, "tecxz5"); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	gh.poll = "tecxz5"
+	if got := h.Handle(context.Background(), 1001, "u"); got != "info gh=tecxz5" {
+		t.Fatalf("first self: %q", got)
+	}
+	if got := h.Handle(context.Background(), 1001, "u"); got != "err ratelimit" {
+		t.Fatalf("first violation: %q", got)
+	}
+	if got := h.Handle(context.Background(), 1001, "u"); got != SilentTimeout {
+		t.Fatalf("ban: %q", got)
+	}
+}
+
+func TestUnlinkUsesMutationLimitButNoopDoesNot(t *testing.T) {
+	h, _ := newHandler(t)
+	h.limiter.limits.LinkPerMin = 1
+	if err := h.Store.StartPending(1001, "dev", "code", "https://github.com/login/device", 5, time.Minute); err != nil {
+		t.Fatalf("pending: %v", err)
+	}
+	if err := h.Store.Activate(1001, "tecxz5"); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	if got := h.Handle(context.Background(), 1001, "d"); got != "deleted" {
+		t.Fatalf("unlink: %q", got)
+	}
+	if got := h.Handle(context.Background(), 1001, "d"); got != "deleted" {
+		t.Fatalf("empty unlink: %q", got)
+	}
+	if err := h.Store.StartPending(1001, "dev2", "code2", "https://github.com/login/device", 5, time.Minute); err != nil {
+		t.Fatalf("reactivate pending: %v", err)
+	}
+	if err := h.Store.Activate(1001, "tecxz5"); err != nil {
+		t.Fatalf("reactivate: %v", err)
+	}
+	h.memo.clear(1001)
+	if got := h.Handle(context.Background(), 1001, "d"); got != "err ratelimit" {
+		t.Fatalf("second real unlink: %q", got)
+	}
+}
+
+func TestRepeatedMutationUsesMemoWithoutStore(t *testing.T) {
+	h, _ := newHandler(t)
+	if err := h.Store.StartPending(1001, "dev", "code", "https://github.com/login/device", 5, time.Minute); err != nil {
+		t.Fatalf("pending: %v", err)
+	}
+	if err := h.Store.Activate(1001, "tecxz5"); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	if got := h.Handle(context.Background(), 1001, "d"); got != "deleted" {
+		t.Fatalf("first unlink: %q", got)
+	}
+	if err := h.Store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+	if got := h.Handle(context.Background(), 1001, "d"); got != "deleted" {
+		t.Fatalf("memoized unlink: %q", got)
+	}
+}
+
+func TestForeignLookupUsesPublicMemo(t *testing.T) {
+	h, _ := newHandler(t)
+	if err := h.Store.StartPending(1001, "dev", "code", "https://github.com/login/device", 5, time.Minute); err != nil {
+		t.Fatalf("pending: %v", err)
+	}
+	if err := h.Store.Activate(1001, "tecxz5"); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	if got := h.Handle(context.Background(), 2002, "u 1001"); got != "info gh=tecxz5" {
+		t.Fatalf("first lookup: %q", got)
+	}
+	if err := h.Store.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+	if got := h.Handle(context.Background(), 2002, "u 1001"); got != "info gh=tecxz5" {
+		t.Fatalf("memoized lookup: %q", got)
 	}
 }
 
@@ -455,8 +568,8 @@ func TestLookupSelfWithoutID(t *testing.T) {
 	if got := h.Handle(context.Background(), 2002, "u 1001"); got != "info gh=tecxz5" {
 		t.Fatalf("foreign: %q", got)
 	}
-	// Свой профиль лимитируется отдельно — 20/мин; четыре запроса уже прошли.
-	for i := 0; i < selfLookupPerMin-4; i++ {
+	// Свой профиль использует отдельный счётчик.
+	for i := 0; i < h.limiter.limits.SelfLookupPerMin-4; i++ {
 		if got := h.Handle(context.Background(), 1001, "u"); got != "info gh=tecxz5" {
 			t.Fatalf("self lookup #%d = %q", i, got)
 		}

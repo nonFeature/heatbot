@@ -101,7 +101,7 @@ func TestUnlinkWakatimeKeepsGitHub(t *testing.T) {
 	if got := h.Handle(context.Background(), 2002, "u 1001"); got != "info gh=octocat" {
 		t.Fatalf("github kept, waka gone: %q", got)
 	}
-	if got := h.Handle(context.Background(), 1001, "dw"); got != "err none" {
+	if got := h.Handle(context.Background(), 1001, "dw"); got != "deleted" {
 		t.Fatalf("double unlink: %q", got)
 	}
 }

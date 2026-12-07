@@ -96,11 +96,95 @@ func TestDotEnvStripsBOM(t *testing.T) {
 
 func TestLoadIgnoresUnknownKeys(t *testing.T) {
 	t.Setenv("BOT_TOKEN", "123456:AAbb")
+	t.Setenv("ENV_FILE", filepath.Join(t.TempDir(), ".missing.env"))
+	setRateEnv(t, "7", "8", "9", "10")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
 	if cfg.ClientID != "" || cfg.DBPepper != "" {
 		t.Fatalf("unexpected values: %q %q", cfg.ClientID, cfg.DBPepper)
+	}
+	if cfg.LookupPerMin != 7 || cfg.SelfLookupPerMin != 8 || cfg.UniqueLookupPerDay != 9 || cfg.LinkPerMin != 10 {
+		t.Fatalf("configured limits: %+v", cfg)
+	}
+}
+
+func setRateEnv(t *testing.T, lookup, self, unique, link string) {
+	t.Helper()
+	t.Setenv("RATE_LOOKUP_PER_MIN", lookup)
+	t.Setenv("RATE_SELF_LOOKUP_PER_MIN", self)
+	t.Setenv("RATE_UNIQUE_LOOKUP_PER_DAY", unique)
+	t.Setenv("RATE_LINK_PER_MIN", link)
+	t.Setenv("RATE_SILENT_BAN_AFTER", "0")
+	t.Setenv("RATE_SILENT_BAN_WINDOW_SECONDS", "0")
+	t.Setenv("RATE_SILENT_BAN_SECONDS", "0")
+}
+
+func TestLoadRateLimitEnvValues(t *testing.T) {
+	t.Setenv("BOT_TOKEN", "123456:AAbb")
+	t.Setenv("ENV_FILE", filepath.Join(t.TempDir(), ".missing.env"))
+	t.Setenv("RATE_LOOKUP_PER_MIN", "41")
+	t.Setenv("RATE_SELF_LOOKUP_PER_MIN", "17")
+	t.Setenv("RATE_UNIQUE_LOOKUP_PER_DAY", "321")
+	t.Setenv("RATE_LINK_PER_MIN", "9")
+	t.Setenv("RATE_SILENT_BAN_AFTER", "0")
+	t.Setenv("RATE_SILENT_BAN_WINDOW_SECONDS", "0")
+	t.Setenv("RATE_SILENT_BAN_SECONDS", "0")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.LookupPerMin != 41 || cfg.SelfLookupPerMin != 17 || cfg.UniqueLookupPerDay != 321 || cfg.LinkPerMin != 9 {
+		t.Fatalf("configured limits: %+v", cfg)
+	}
+}
+
+func TestLoadSilentBanConfig(t *testing.T) {
+	t.Setenv("BOT_TOKEN", "123456:AAbb")
+	t.Setenv("ENV_FILE", filepath.Join(t.TempDir(), ".missing.env"))
+	setRateEnv(t, "1", "1", "1", "1")
+	t.Setenv("RATE_SILENT_BAN_AFTER", "3")
+	t.Setenv("RATE_SILENT_BAN_WINDOW_SECONDS", "60")
+	t.Setenv("RATE_SILENT_BAN_SECONDS", "300")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("silent ban config: %v", err)
+	}
+	if cfg.SilentBanAfter != 3 || cfg.SilentBanWindowSec != 60 || cfg.SilentBanSec != 300 {
+		t.Fatalf("silent ban config mismatch: %+v", cfg)
+	}
+}
+
+func TestLoadAllowsDisabledRateLimits(t *testing.T) {
+	t.Setenv("BOT_TOKEN", "123456:AAbb")
+	t.Setenv("ENV_FILE", filepath.Join(t.TempDir(), ".missing.env"))
+	setRateEnv(t, "0", "0", "0", "0")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("zero limits: %v", err)
+	}
+	if cfg.LookupPerMin != 0 || cfg.SelfLookupPerMin != 0 || cfg.UniqueLookupPerDay != 0 || cfg.LinkPerMin != 0 {
+		t.Fatalf("zero limits changed: %+v", cfg)
+	}
+}
+
+func TestLoadRejectsInvalidRateLimit(t *testing.T) {
+	t.Setenv("BOT_TOKEN", "123456:AAbb")
+	t.Setenv("ENV_FILE", filepath.Join(t.TempDir(), ".missing.env"))
+	setRateEnv(t, "1", "1", "1", "1")
+	t.Setenv("RATE_LOOKUP_PER_MIN", "-1")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected negative rate limit error")
+	}
+}
+
+func TestLoadRequiresEveryRateLimit(t *testing.T) {
+	t.Setenv("BOT_TOKEN", "123456:AAbb")
+	t.Setenv("ENV_FILE", filepath.Join(t.TempDir(), ".missing.env"))
+	setRateEnv(t, "1", "1", "1", "1")
+	t.Setenv("RATE_LINK_PER_MIN", "")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected missing rate limit error")
 	}
 }

@@ -45,7 +45,15 @@ func main() {
 	defer st.Close()
 
 	gh := githubapi.New()
-	handler := inline.New(st, gh, cfg.ClientID)
+	handler := inline.New(st, gh, cfg.ClientID, inline.RateConfig{
+		LookupPerMin:       cfg.LookupPerMin,
+		SelfLookupPerMin:   cfg.SelfLookupPerMin,
+		UniqueLookupPerDay: cfg.UniqueLookupPerDay,
+		LinkPerMin:         cfg.LinkPerMin,
+		SilentBanAfter:     cfg.SilentBanAfter,
+		SilentBanWindowSec: cfg.SilentBanWindowSec,
+		SilentBanSec:       cfg.SilentBanSec,
+	})
 	handler.Wakatime = wakatime.New()
 	handler.Log = log
 	b, err := bot.New(cfg, handler, log)
