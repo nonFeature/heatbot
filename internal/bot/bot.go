@@ -17,6 +17,7 @@ import (
 
 	"github.com/tecxz5/gh-heatmap-backend/internal/config"
 	"github.com/tecxz5/gh-heatmap-backend/internal/inline"
+	"github.com/tecxz5/gh-heatmap-backend/internal/stats"
 )
 
 const (
@@ -37,6 +38,7 @@ type Bot struct {
 	h        queryHandler
 	log      *slog.Logger
 	scrubber *strings.Replacer
+	stats    *stats.Collector
 }
 
 type slogTelegoLogger struct {
@@ -84,7 +86,14 @@ func New(cfg *config.Config, h queryHandler, log *slog.Logger, extraOpts ...tele
 	if err != nil {
 		return nil, err
 	}
-	return &Bot{api: api, h: h, log: log, scrubber: scrubber}, nil
+	return &Bot{api: api, h: h, log: log, scrubber: scrubber, stats: stats.New()}, nil
+}
+
+func (b *Bot) TakeStats() []stats.Row {
+	if b == nil || b.stats == nil {
+		return nil
+	}
+	return b.stats.Take()
 }
 
 func (b *Bot) sanitizeErr(err error) string {
@@ -200,10 +209,12 @@ func (b *Bot) answer(ctx context.Context, q *telego.InlineQuery) {
 	text := b.h.Handle(ctx, q.From.ID, q.Query)
 	ms := time.Since(started).Milliseconds()
 	if text == inline.SilentTimeout {
+		b.stats.Observe(cmd, "silent_timeout", ms)
 		b.log.Info("inline", "cmd", cmd, "outcome", "silent_timeout", "ms", ms)
 		return
 	}
 	if text == "" {
+		b.stats.Observe(cmd, "empty", ms)
 		// Пустое поле: отвечаем пустой выдачей, без карточки-подсказки.
 		b.log.Info("inline", "cmd", cmd, "outcome", "empty", "ms", ms)
 		if err := b.api.AnswerInlineQuery(ctx, &telego.AnswerInlineQueryParams{
@@ -216,7 +227,9 @@ func (b *Bot) answer(ctx context.Context, q *telego.InlineQuery) {
 		}
 		return
 	}
-	b.log.Info("inline", "cmd", cmd, "outcome", answerOutcome(text), "ms", ms)
+	outcome := answerOutcome(text)
+	b.stats.Observe(cmd, outcome, ms)
+	b.log.Info("inline", "cmd", cmd, "outcome", outcome, "ms", ms)
 
 	params := &telego.AnswerInlineQueryParams{
 		InlineQueryID: q.ID,

@@ -78,6 +78,16 @@ func Open(path, pepper string) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+// ProfileCount возвращает число пользователей хотя бы с одной привязкой.
+// GitHub и WakaTime у одного Telegram-пользователя считаются одним профилем.
+func (s *Store) ProfileCount() (int64, error) {
+	var count int64
+	err := s.db.QueryRow(`
+		SELECT COUNT(*) FROM users
+		WHERE length(login_hmac) > 0 OR length(wakatime_hmac) > 0`).Scan(&count)
+	return count, err
+}
+
 func deriveKey(master []byte, domain string) [32]byte {
 	mac := hmac.New(sha256.New, master)
 	_, _ = mac.Write([]byte(domain))

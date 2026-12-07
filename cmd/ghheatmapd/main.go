@@ -17,6 +17,7 @@ import (
 	"github.com/tecxz5/gh-heatmap-backend/internal/config"
 	"github.com/tecxz5/gh-heatmap-backend/internal/githubapi"
 	"github.com/tecxz5/gh-heatmap-backend/internal/inline"
+	"github.com/tecxz5/gh-heatmap-backend/internal/stats"
 	"github.com/tecxz5/gh-heatmap-backend/internal/store"
 	"github.com/tecxz5/gh-heatmap-backend/internal/wakatime"
 )
@@ -68,7 +69,28 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	session, statsPath, statsErr := stats.Start(cfg.StatsDir, time.Now())
+	if statsErr != nil {
+		log.Warn("stats session unavailable", "err", statsErr)
+	} else {
+		log.Info("stats session started", "file", statsPath)
+	}
+
 	var cleanupWG sync.WaitGroup
+	runStats := func() {
+		rows := b.TakeStats()
+		if len(rows) == 0 {
+			return
+		}
+		if session != nil {
+			if err := session.Snapshot(time.Now(), rows); err != nil {
+				log.Warn("write stats snapshot", "err", err)
+			}
+		}
+		for _, row := range rows {
+			log.Info("stats", "cmd", row.Command, "outcome", row.Outcome, "count", row.Count, "total_ms", row.TotalMS)
+		}
+	}
 	cleanupWG.Add(1)
 	go func() {
 		defer cleanupWG.Done()
@@ -88,6 +110,7 @@ func main() {
 				return
 			case <-ticker.C:
 				runCleanup()
+				runStats()
 			}
 		}
 	}()
@@ -95,6 +118,21 @@ func main() {
 	err = b.Run(ctx)
 	stop()
 	cleanupWG.Wait()
+	finalRows := b.TakeStats()
+	profiles, profileErr := st.ProfileCount()
+	if profileErr != nil {
+		log.Warn("count profiles", "err", profileErr)
+		profiles = 0
+	}
+	if session != nil {
+		if err := session.Close(time.Now(), finalRows, profiles); err != nil {
+			log.Warn("close stats session", "err", err)
+		}
+	}
+	log.Info("stats", "profiles", profiles)
+	for _, row := range finalRows {
+		log.Info("stats", "cmd", row.Command, "outcome", row.Outcome, "count", row.Count, "total_ms", row.TotalMS)
+	}
 	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Error("bot", "err", err)
 		os.Exit(1)

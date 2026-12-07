@@ -14,6 +14,7 @@ type Config struct {
 	DBPath   string // DB_PATH
 	DBPepper string // DB_PEPPER — секретный ключ для HMAC и шифрования базы
 	ClientID string // GITHUB_CLIENT_ID — OAuth App с device flow
+	StatsDir string // STATS_DIR — каталог файлов сессий статистики
 
 	LookupPerMin       int // RATE_LOOKUP_PER_MIN
 	SelfLookupPerMin   int // RATE_SELF_LOOKUP_PER_MIN
@@ -46,6 +47,7 @@ func Load() (*Config, error) {
 		DBPath:   envOr("DB_PATH", "gh-heatmap.db"),
 		DBPepper: strings.TrimSpace(os.Getenv("DB_PEPPER")),
 		ClientID: strings.TrimSpace(os.Getenv("GITHUB_CLIENT_ID")),
+		StatsDir: envOr("STATS_DIR", "stats"),
 		EnvFile:  envFile,
 		EnvKeys:  envKeys,
 	}

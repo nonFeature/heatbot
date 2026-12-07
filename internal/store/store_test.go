@@ -119,6 +119,36 @@ func TestGetPublicOmitsDeviceFlowFields(t *testing.T) {
 	}
 }
 
+func TestProfileCountCountsUsersOnce(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "profiles.db"), testPepper)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer st.Close()
+	if err := st.StartPending(1001, "dev", "code", "https://github.com/login/device", 5, time.Minute); err != nil {
+		t.Fatalf("pending: %v", err)
+	}
+	if err := st.Activate(1001, "octocat"); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	if err := st.SetWakatime(1001, "01234567-89ab-cdef-0123-456789abcdef"); err != nil {
+		t.Fatalf("wakatime: %v", err)
+	}
+	if err := st.SetWakatime(2002, "fedcba98-7654-3210-fedc-ba9876543210"); err != nil {
+		t.Fatalf("second wakatime: %v", err)
+	}
+	if err := st.SetPrefs(3003, "order=github_first"); err != nil {
+		t.Fatalf("prefs: %v", err)
+	}
+	count, err := st.ProfileCount()
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("profile count = %d, want 2", count)
+	}
+}
+
 func TestCleanupExpired(t *testing.T) {
 	st, err := Open(filepath.Join(t.TempDir(), "cleanup.db"), testPepper)
 	if err != nil {
