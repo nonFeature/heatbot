@@ -1,6 +1,4 @@
-// Command ghheatmapd — инлайн-бот связки Telegram ↔ GitHub для плагина gh_heatmap.
-//
-// Запуск: BOT_TOKEN=... GITHUB_CLIENT_ID=... DB_PATH=gh-heatmap.db ./ghheatmapd
+// Инлайн-бот для привязки внешних сервисов к Telegram и синхронизации настроек heatmap.
 package main
 
 import (
@@ -13,16 +11,19 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/tecxz5/gh-heatmap-backend/internal/bot"
-	"github.com/tecxz5/gh-heatmap-backend/internal/config"
-	"github.com/tecxz5/gh-heatmap-backend/internal/githubapi"
-	"github.com/tecxz5/gh-heatmap-backend/internal/inline"
-	"github.com/tecxz5/gh-heatmap-backend/internal/stats"
-	"github.com/tecxz5/gh-heatmap-backend/internal/store"
-	"github.com/tecxz5/gh-heatmap-backend/internal/wakatime"
+	"github.com/nonFeature/heatbot/internal/bot"
+	"github.com/nonFeature/heatbot/internal/config"
+	"github.com/nonFeature/heatbot/internal/githubapi"
+	"github.com/nonFeature/heatbot/internal/inline"
+	"github.com/nonFeature/heatbot/internal/stats"
+	"github.com/nonFeature/heatbot/internal/store"
+	"github.com/nonFeature/heatbot/internal/wakatime"
 )
 
-const cleanupInterval = 10 * time.Minute
+const (
+	cleanupInterval      = 10 * time.Minute
+	cacheCleanupInterval = time.Minute
+)
 
 func main() {
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -102,8 +103,11 @@ func main() {
 			}
 		}
 		runCleanup()
+		handler.CleanupCaches(time.Now())
 		ticker := time.NewTicker(cleanupInterval)
 		defer ticker.Stop()
+		cacheTicker := time.NewTicker(cacheCleanupInterval)
+		defer cacheTicker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
@@ -111,6 +115,8 @@ func main() {
 			case <-ticker.C:
 				runCleanup()
 				runStats()
+			case now := <-cacheTicker.C:
+				handler.CleanupCaches(now)
 			}
 		}
 	}()

@@ -15,9 +15,9 @@ import (
 	"github.com/mymmrac/telego"
 	"github.com/mymmrac/telego/telegoapi"
 
-	"github.com/tecxz5/gh-heatmap-backend/internal/config"
-	"github.com/tecxz5/gh-heatmap-backend/internal/inline"
-	"github.com/tecxz5/gh-heatmap-backend/internal/stats"
+	"github.com/nonFeature/heatbot/internal/config"
+	"github.com/nonFeature/heatbot/internal/inline"
+	"github.com/nonFeature/heatbot/internal/stats"
 )
 
 const (
@@ -238,7 +238,7 @@ func (b *Bot) answer(ctx context.Context, q *telego.InlineQuery) {
 		Results: []telego.InlineQueryResult{&telego.InlineQueryResultArticle{
 			Type:  "article",
 			ID:    "r",
-			Title: "gh-heatmap",
+			Title: "heatmap",
 			InputMessageContent: &telego.InputTextMessageContent{
 				MessageText: text,
 			},

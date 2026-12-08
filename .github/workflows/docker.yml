@@ -24,6 +24,9 @@ jobs:
   docker:
     needs: test
     runs-on: ubuntu-latest
+    concurrency:
+      group: ghcr-${{ github.repository }}
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
@@ -61,3 +64,20 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Clean up old GHCR images
+        if: github.event_name != 'pull_request'
+        # Multi-arch-aware cleanup preserves children of retained images.
+        uses: dataaxiom/ghcr-cleanup-action@ac45a8c04b1eb4b27974ca79a0a74f344c93664b # v1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          owner: ${{ github.repository_owner }}
+          package: ${{ github.event.repository.name }}
+          keep-n-tagged: 5
+          exclude-tags: latest,main,master
+          delete-untagged: 'true'
+          delete-ghost-images: 'false'
+          delete-partial-images: 'false'
+          delete-orphaned-images: 'false'
+          dry-run: 'false'
+          validate: 'true'

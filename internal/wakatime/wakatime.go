@@ -2,7 +2,6 @@ package wakatime
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,8 +21,8 @@ const (
 )
 
 var (
-	// ErrInvalidKey: ключ пустой, неверный или отозван (401/403).
-	ErrInvalidKey = errors.New("wakatime: invalid api key")
+	// ErrInvalidToken: access token is empty, invalid, or revoked (401/403).
+	ErrInvalidToken = errors.New("wakatime: invalid OAuth token")
 	// ErrRateLimit: WakaTime вернул 429.
 	ErrRateLimit = errors.New("wakatime: rate limit")
 	// ErrBadResponse: ответ не JSON или id не похож на UUID.
@@ -32,19 +31,9 @@ var (
 
 var uuidRe = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
-// keyRe: допустимые символы ключа WakaTime (печатный ASCII).
-var keyRe = regexp.MustCompile(`^[0-9A-Za-z._-]{20,64}$`)
-
-// normalizeKey чистит ввод: невидимые символы (BOM, zero-width, управляющие)
-// из копипаста обрезаются до TrimSpace и ломают авторизацию.
-func normalizeKey(key string) string {
-	var b strings.Builder
-	for _, r := range key {
-		if r >= 0x20 && r < 0x7f {
-			b.WriteRune(r)
-		}
-	}
-	return strings.TrimSpace(b.String())
+// normalizeAccessToken removes surrounding whitespace from a pasted OAuth token.
+func normalizeAccessToken(token string) string {
+	return strings.TrimSpace(token)
 }
 
 type Client struct {
@@ -68,30 +57,27 @@ type currentUser struct {
 	} `json:"data"`
 }
 
-// CurrentUserID возвращает UUID владельца API-ключа (GET /users/current).
-// Ключ уходит только в заголовке Authorization и нигде не попадает в URL, логи и ошибки.
-func (c *Client) CurrentUserID(ctx context.Context, apiKey string) (string, error) {
-	raw := apiKey
-	apiKey = normalizeKey(apiKey)
-	slog.Info("wakatime key check", "raw_len", len(raw), "clean_len", len(apiKey),
-		"charset_ok", keyRe.MatchString(apiKey))
-	if apiKey == "" {
-		return "", ErrInvalidKey
+// CurrentUserID returns the UUID belonging to an OAuth access token.
+// The token is sent to WakaTime only in the Bearer header; it is not logged or persisted.
+func (c *Client) CurrentUserID(ctx context.Context, accessToken string) (string, error) {
+	accessToken = normalizeAccessToken(accessToken)
+	if accessToken == "" {
+		return "", ErrInvalidToken
 	}
 
-	id, status, err := c.getUsersCurrent(ctx, apiKey)
+	id, status, err := c.getUsersCurrent(ctx, accessToken)
 	if err != nil {
 		return "", err // rate limit, битый JSON, обрыв сети
 	}
 	if id != "" {
 		return id, nil
 	}
-	// Никакого fallback с ?api_key=: ключ в query утекает в логи прокси и URL.
-	// Если WakaTime не принимает Basic — это ошибка ключа, а не повод светить его.
+	// No query-string fallback: it could expose the OAuth token in URLs and proxy logs.
+	// A failed Bearer request is an auth error, not a reason to leak the token.
 	slog.Info("wakatime auth failed", "status", status)
 	switch {
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
-		return "", ErrInvalidKey
+		return "", ErrInvalidToken
 	case status == http.StatusTooManyRequests:
 		return "", ErrRateLimit
 	default:
@@ -99,9 +85,9 @@ func (c *Client) CurrentUserID(ctx context.Context, apiKey string) (string, erro
 	}
 }
 
-// getUsersCurrent делает GET /users/current с ключом только в Basic Authorization.
-// Возвращает id (пустой при неудаче) и HTTP-статус; тело ответа никуда не логируется.
-func (c *Client) getUsersCurrent(ctx context.Context, apiKey string) (id string, status int, err error) {
+// getUsersCurrent requests /users/current with the OAuth token in Bearer Authorization.
+// It returns the UUID and HTTP status; response bodies are never logged.
+func (c *Client) getUsersCurrent(ctx context.Context, accessToken string) (id string, status int, err error) {
 	u := c.apiBase + "/users/current"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -109,7 +95,7 @@ func (c *Client) getUsersCurrent(ctx context.Context, apiKey string) (id string,
 	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(apiKey)))
+	req.Header.Set("Authorization", "Bearer "+accessToken)
 
 	resp, err := c.http.Do(req)
 	if err != nil {

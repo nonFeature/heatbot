@@ -14,15 +14,17 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tecxz5/gh-heatmap-backend/internal/githubapi"
-	"github.com/tecxz5/gh-heatmap-backend/internal/store"
-	"github.com/tecxz5/gh-heatmap-backend/internal/wakatime"
+	"github.com/nonFeature/heatbot/internal/githubapi"
+	"github.com/nonFeature/heatbot/internal/store"
+	"github.com/nonFeature/heatbot/internal/wakatime"
 )
 
 const (
-	PendingTTL     = 15 * time.Minute
-	maxRateEntries = 10_000
-	publicMemoTTL  = 5 * time.Second
+	PendingTTL      = 15 * time.Minute
+	maxRateEntries  = 10_000
+	maxMemoEntries  = 10_000
+	maxAbuseEntries = 10_000
+	publicMemoTTL   = 5 * time.Second
 )
 
 const SilentTimeout = "\x00silent_timeout"
@@ -46,7 +48,7 @@ type GitHub interface {
 }
 
 type Wakatime interface {
-	CurrentUserID(ctx context.Context, apiKey string) (string, error)
+	CurrentUserID(ctx context.Context, accessToken string) (string, error)
 }
 
 type userRate struct {
@@ -93,7 +95,19 @@ func (rl *rateLimiter) violation(from int64, now time.Time) bool {
 	}
 	state := rl.abuse[from]
 	window := time.Duration(rl.limits.SilentBanWindowSec) * time.Second
-	if state == nil || !now.Before(state.started.Add(window)) {
+	if state == nil {
+		if len(rl.abuse) >= maxAbuseEntries {
+			rl.cleanupAbuseLocked(now, window)
+		}
+		if len(rl.abuse) >= maxAbuseEntries {
+			// Preserve active bans; when full, fail closed for an untracked violator.
+			return true
+		}
+		state = &abuseState{started: now}
+		rl.abuse[from] = state
+	} else if now.Before(state.bannedTill) {
+		return true
+	} else if !now.Before(state.started.Add(window)) {
 		state = &abuseState{started: now}
 		rl.abuse[from] = state
 	}
@@ -104,6 +118,25 @@ func (rl *rateLimiter) violation(from int64, now time.Time) bool {
 		return true
 	}
 	return false
+}
+
+func (rl *rateLimiter) cleanupAbuseLocked(now time.Time, window time.Duration) {
+	for from, state := range rl.abuse {
+		if !now.Before(state.bannedTill) && !now.Before(state.started.Add(window)) {
+			delete(rl.abuse, from)
+		}
+	}
+}
+
+func (rl *rateLimiter) cleanup(now time.Time) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	for from, entry := range rl.users {
+		if now.Sub(entry.lastSeen) >= 24*time.Hour {
+			delete(rl.users, from)
+		}
+	}
+	rl.cleanupAbuseLocked(now, time.Duration(rl.limits.SilentBanWindowSec)*time.Second)
 }
 
 func (rl *rateLimiter) entryLocked(from int64, now time.Time) *userRate {
@@ -237,7 +270,40 @@ func (m *mutationMemo) put(key mutationMemoKey, response string, now time.Time) 
 	if m.items == nil {
 		m.items = make(map[mutationMemoKey]mutationMemoEntry)
 	}
+	if _, exists := m.items[key]; !exists && len(m.items) >= maxMemoEntries {
+		m.makeRoomLocked(now)
+	}
 	m.items[key] = mutationMemoEntry{response: response, expires: now.Add(mutationMemoTTL)}
+}
+
+func (m *mutationMemo) makeRoomLocked(now time.Time) {
+	for key, entry := range m.items {
+		if !now.Before(entry.expires) {
+			delete(m.items, key)
+		}
+	}
+	if len(m.items) < maxMemoEntries {
+		return
+	}
+	var oldestKey mutationMemoKey
+	var oldestExpiry time.Time
+	first := true
+	for key, entry := range m.items {
+		if first || entry.expires.Before(oldestExpiry) {
+			oldestKey, oldestExpiry, first = key, entry.expires, false
+		}
+	}
+	delete(m.items, oldestKey)
+}
+
+func (m *mutationMemo) cleanup(now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key, entry := range m.items {
+		if !now.Before(entry.expires) {
+			delete(m.items, key)
+		}
+	}
 }
 
 func (m *mutationMemo) clear(from int64) {
@@ -292,7 +358,40 @@ func (m *publicMemo) put(id int64, response string, now time.Time) {
 	if m.items == nil {
 		m.items = make(map[int64]publicMemoEntry)
 	}
+	if _, exists := m.items[id]; !exists && len(m.items) >= maxMemoEntries {
+		m.makeRoomLocked(now)
+	}
 	m.items[id] = publicMemoEntry{response: response, expires: now.Add(publicMemoTTL)}
+}
+
+func (m *publicMemo) makeRoomLocked(now time.Time) {
+	for id, entry := range m.items {
+		if !now.Before(entry.expires) {
+			delete(m.items, id)
+		}
+	}
+	if len(m.items) < maxMemoEntries {
+		return
+	}
+	var oldestID int64
+	var oldestExpiry time.Time
+	first := true
+	for id, entry := range m.items {
+		if first || entry.expires.Before(oldestExpiry) {
+			oldestID, oldestExpiry, first = id, entry.expires, false
+		}
+	}
+	delete(m.items, oldestID)
+}
+
+func (m *publicMemo) cleanup(now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, entry := range m.items {
+		if !now.Before(entry.expires) {
+			delete(m.items, id)
+		}
+	}
 }
 
 func (m *publicMemo) clear(id int64) {
@@ -329,6 +428,16 @@ func (h *Handler) answerCode(step string, err error) string {
 
 func New(st *store.Store, gh GitHub, clientID string, limits RateConfig) *Handler {
 	return &Handler{Store: st, GitHub: gh, ClientID: clientID, Now: time.Now, limiter: rateLimiter{limits: limits}}
+}
+
+// CleanupCaches frees expired in-memory entries without touching stored profiles.
+func (h *Handler) CleanupCaches(now time.Time) {
+	if h == nil {
+		return
+	}
+	h.memo.cleanup(now)
+	h.public.cleanup(now)
+	h.limiter.cleanup(now)
 }
 
 func (h *Handler) limited(from int64, response string) string {
@@ -433,16 +542,14 @@ func codeAnswer(userCode, uri string) string {
 	return fmt.Sprintf("code %s %s", userCode, uri)
 }
 
-// LinkWakatime — «w <api-ключ>»: ключ один раз показывается WakaTime и сразу
-// забывается. В базе и в ответе — только публичный UUID, который WakaTime вернула
-// для владельца ключа; секретный ключ нигде не хранится и не выдаётся.
-func (h *Handler) LinkWakatime(ctx context.Context, from int64, key string) string {
-	key = strings.TrimSpace(key)
-	if key == "" {
+// LinkWakatime принимает OAuth-токен, проверяет его в WakaTime и сохраняет только публичный UUID.
+func (h *Handler) LinkWakatime(ctx context.Context, from int64, accessToken string) string {
+	accessToken = strings.TrimSpace(accessToken)
+	if accessToken == "" {
 		return "err token"
 	}
-	keyHash := fmt.Sprintf("%x", sha256.Sum256([]byte(key)))
-	if response, ok := h.memoGet(from, "w", keyHash); ok {
+	tokenHash := fmt.Sprintf("%x", sha256.Sum256([]byte(accessToken)))
+	if response, ok := h.memoGet(from, "w", tokenHash); ok {
 		return response
 	}
 	if !h.limiter.allowLink(from, h.Now()) {
@@ -451,10 +558,10 @@ func (h *Handler) LinkWakatime(ctx context.Context, from int64, key string) stri
 	if h.Wakatime == nil {
 		return "err disabled"
 	}
-	id, err := h.Wakatime.CurrentUserID(ctx, key)
+	id, err := h.Wakatime.CurrentUserID(ctx, accessToken)
 	if err != nil {
 		switch {
-		case errors.Is(err, wakatime.ErrInvalidKey):
+		case errors.Is(err, wakatime.ErrInvalidToken):
 			return "err key"
 		case errors.Is(err, wakatime.ErrRateLimit):
 			return "err ratelimit"

@@ -17,7 +17,7 @@ import (
 
 	"github.com/mymmrac/telego"
 
-	"github.com/tecxz5/gh-heatmap-backend/internal/config"
+	"github.com/nonFeature/heatbot/internal/config"
 )
 
 type stubHandler struct {
@@ -222,7 +222,21 @@ func TestSanitizeErrMasksToken(t *testing.T) {
 func TestAnswerLogsNoPII(t *testing.T) {
 	var buf bytes.Buffer
 	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	titles := make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Results []struct {
+				Title string `json:"title"`
+			} `json:"results"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode inline answer: %v", err)
+		}
+		title := ""
+		if len(req.Results) == 1 {
+			title = req.Results[0].Title
+		}
+		titles <- title
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
 	}))
@@ -241,6 +255,14 @@ func TestAnswerLogsNoPII(t *testing.T) {
 		From:  telego.User{ID: 777666555},
 		Query: "u 999888777 1732460000123",
 	})
+	select {
+	case title := <-titles:
+		if title != "heatmap" {
+			t.Errorf("inline title = %q, want heatmap", title)
+		}
+	default:
+		t.Fatal("inline answer was not sent")
+	}
 
 	logged := buf.String()
 	for _, secret := range []string{"777666555", "999888777", "secretghuser"} {

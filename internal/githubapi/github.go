@@ -14,7 +14,7 @@ import (
 const (
 	defaultAPIBase   = "https://api.github.com"
 	defaultOAuthBase = "https://github.com/login"
-	userAgent        = "gh-heatmap-backend"
+	userAgent        = "heatmap-backend"
 	httpTimeout      = 15 * time.Second
 )
 

@@ -1,11 +1,13 @@
 package wakatime
 
 import (
+	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,11 +30,10 @@ func TestCurrentUserID_OK(t *testing.T) {
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 		}
 		if r.URL.RawQuery != "" {
-			t.Errorf("api key leaked into query: %q", r.URL.RawQuery)
+			t.Errorf("OAuth token leaked into query: %q", r.URL.RawQuery)
 		}
-		want := "Basic " + base64.StdEncoding.EncodeToString([]byte("waka_secret"))
-		if got := r.Header.Get("Authorization"); got != want {
-			t.Errorf("Authorization = %q, want %q", got, want)
+		if got := r.Header.Get("Authorization"); got != "Bearer waka_secret" {
+			t.Errorf("Authorization = %q, want Bearer access token", got)
 		}
 		if r.Header.Get("User-Agent") != userAgent {
 			t.Errorf("bad User-Agent: %q", r.Header.Get("User-Agent"))
@@ -58,14 +59,14 @@ func TestCurrentUserID_LowercasesID(t *testing.T) {
 	}
 }
 
-func TestCurrentUserID_EmptyKeyNoRequest(t *testing.T) {
+func TestCurrentUserID_EmptyTokenNoRequest(t *testing.T) {
 	var hits int32
 	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&hits, 1)
 	})
 	for _, k := range []string{"", "   "} {
-		if _, err := c.CurrentUserID(context.Background(), k); !errors.Is(err, ErrInvalidKey) {
-			t.Errorf("key %q: err = %v, want ErrInvalidKey", k, err)
+		if _, err := c.CurrentUserID(context.Background(), k); !errors.Is(err, ErrInvalidToken) {
+			t.Errorf("token %q: err = %v, want ErrInvalidToken", k, err)
 		}
 	}
 	if hits != 0 {
@@ -80,8 +81,8 @@ func TestCurrentUserID_Statuses(t *testing.T) {
 		body   string
 		want   error // nil = любая не-сентинельная ошибка
 	}{
-		{"401", http.StatusUnauthorized, `{}`, ErrInvalidKey},
-		{"403", http.StatusForbidden, `{}`, ErrInvalidKey},
+		{"401", http.StatusUnauthorized, `{}`, ErrInvalidToken},
+		{"403", http.StatusForbidden, `{}`, ErrInvalidToken},
 		{"429", http.StatusTooManyRequests, `{}`, ErrRateLimit},
 		{"500", http.StatusInternalServerError, `oops`, nil},
 		{"bad json", http.StatusOK, `not json`, ErrBadResponse},
@@ -92,7 +93,7 @@ func TestCurrentUserID_Statuses(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.RawQuery != "" {
-					t.Errorf("api key leaked into query: %q", r.URL.RawQuery)
+					t.Errorf("OAuth token leaked into query: %q", r.URL.RawQuery)
 				}
 				w.WriteHeader(tt.status)
 				_, _ = w.Write([]byte(tt.body))
@@ -104,14 +105,14 @@ func TestCurrentUserID_Statuses(t *testing.T) {
 			if tt.want != nil && !errors.Is(err, tt.want) {
 				t.Fatalf("err = %v, want %v", err, tt.want)
 			}
-			if tt.want == nil && (errors.Is(err, ErrInvalidKey) || errors.Is(err, ErrRateLimit) || errors.Is(err, ErrBadResponse)) {
+			if tt.want == nil && (errors.Is(err, ErrInvalidToken) || errors.Is(err, ErrRateLimit) || errors.Is(err, ErrBadResponse)) {
 				t.Fatalf("5xx must not map to a sentinel, got %v", err)
 			}
 		})
 	}
 }
 
-func TestCurrentUserID_ErrorDoesNotLeakKey(t *testing.T) {
+func TestCurrentUserID_ErrorDoesNotLeakToken(t *testing.T) {
 	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 	})
@@ -119,8 +120,27 @@ func TestCurrentUserID_ErrorDoesNotLeakKey(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error")
 	}
-	if s := err.Error(); containsAny(s, "waka_supersecret", base64.StdEncoding.EncodeToString([]byte("waka_supersecret"))) {
-		t.Fatalf("error leaks key: %v", s)
+	if s := err.Error(); strings.Contains(s, "waka_supersecret") {
+		t.Fatalf("error leaks OAuth token: %v", s)
+	}
+}
+
+func TestCurrentUserID_DoesNotLogTokenMetadata(t *testing.T) {
+	var output bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&output, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	c := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	_, _ = c.CurrentUserID(context.Background(), "waka_supersecret")
+
+	logged := output.String()
+	for _, field := range []string{"raw_len", "clean_len", "charset_ok", "waka_supersecret"} {
+		if strings.Contains(logged, field) {
+			t.Fatalf("OAuth token metadata %q leaked to logs: %s", field, logged)
+		}
 	}
 }
 
@@ -140,22 +160,4 @@ func TestCurrentUserID_ContextCancel(t *testing.T) {
 	if time.Since(start) > time.Second {
 		t.Fatal("request did not respect context")
 	}
-}
-
-func containsAny(s string, subs ...string) bool {
-	for _, sub := range subs {
-		if len(sub) > 0 && len(s) >= len(sub) && indexOf(s, sub) >= 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func indexOf(s, sub string) int {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return i
-		}
-	}
-	return -1
 }

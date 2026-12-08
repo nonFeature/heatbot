@@ -6,11 +6,12 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/tecxz5/gh-heatmap-backend/internal/githubapi"
-	"github.com/tecxz5/gh-heatmap-backend/internal/store"
+	"github.com/nonFeature/heatbot/internal/githubapi"
+	"github.com/nonFeature/heatbot/internal/store"
 )
 
 type fakeGitHub struct {
@@ -665,5 +666,206 @@ func TestLookupAllPartial(t *testing.T) {
 	_ = h.Handle(context.Background(), 3004, "l")
 	if got := h.Handle(context.Background(), 2002, "u 3004"); got != "none" {
 		t.Fatalf("u pending must stay hidden = %q", got)
+	}
+}
+
+func TestMemoCleanupRemovesExpiredEntries(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var mutations mutationMemo
+	var public publicMemo
+	mutations.put(mutationMemoKey{from: 1, op: "p", arg: "a"}, "old", now.Add(-mutationMemoTTL-time.Second))
+	public.put(1, "old", now.Add(-publicMemoTTL-time.Second))
+	mutations.put(mutationMemoKey{from: 2, op: "p", arg: "b"}, "new", now)
+	public.put(2, "new", now)
+
+	mutations.cleanup(now)
+	public.cleanup(now)
+	if _, ok := mutations.items[mutationMemoKey{from: 1, op: "p", arg: "a"}]; ok {
+		t.Fatal("expired mutation entry survived cleanup")
+	}
+	if _, ok := public.items[1]; ok {
+		t.Fatal("expired public entry survived cleanup")
+	}
+	if _, ok := mutations.get(mutationMemoKey{from: 2, op: "p", arg: "b"}, now); !ok {
+		t.Fatal("live mutation entry was removed")
+	}
+	if _, ok := public.get(2, now); !ok {
+		t.Fatal("live public entry was removed")
+	}
+}
+
+func TestAbuseCleanupKeepsActiveBans(t *testing.T) {
+	rl := rateLimiter{limits: RateConfig{SilentBanAfter: 1, SilentBanWindowSec: 60, SilentBanSec: 300}}
+	now := time.Unix(1_700_000_000, 0)
+	if !rl.violation(1, now) || !rl.banned(1, now.Add(time.Second)) {
+		t.Fatal("expected active ban")
+	}
+	rl.cleanup(now.Add(61 * time.Second))
+	if !rl.banned(1, now.Add(61*time.Second)) {
+		t.Fatal("cleanup removed an active ban")
+	}
+	rl.cleanup(now.Add(301 * time.Second))
+	if _, ok := rl.abuse[1]; ok {
+		t.Fatal("expired ban survived cleanup")
+	}
+}
+
+func TestAbuseViolationKeepsBanAfterWindowExpires(t *testing.T) {
+	rl := rateLimiter{limits: RateConfig{SilentBanAfter: 2, SilentBanWindowSec: 60, SilentBanSec: 300}}
+	now := time.Unix(1_700_000_000, 0)
+	if rl.violation(1, now) || !rl.violation(1, now) {
+		t.Fatal("expected a ban on the second violation")
+	}
+	deadline := rl.abuse[1].bannedTill
+	if !rl.violation(1, now.Add(61*time.Second)) || !rl.banned(1, now.Add(61*time.Second)) {
+		t.Fatal("a later violation reset the active ban after its counting window expired")
+	}
+	if !rl.abuse[1].bannedTill.Equal(deadline) {
+		t.Fatal("a later violation changed the active ban's deadline")
+	}
+}
+
+func TestHandlerCleanupCachesDropsStaleEntries(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	h := New(nil, nil, "", RateConfig{SilentBanAfter: 2, SilentBanWindowSec: 60, SilentBanSec: 300})
+	oldKey := mutationMemoKey{from: 1, op: "l"}
+	liveKey := mutationMemoKey{from: 2, op: "l"}
+	h.memo.put(oldKey, "code old", now.Add(-mutationMemoTTL))
+	h.memo.put(liveKey, "code live", now)
+	h.public.put(1, "old", now.Add(-publicMemoTTL))
+	h.public.put(2, "live", now)
+	h.limiter.users = map[int64]*userRate{
+		1: {lastSeen: now.Add(-24*time.Hour - time.Nanosecond)},
+		2: {lastSeen: now, minSelf: 1},
+	}
+	h.limiter.abuse = map[int64]*abuseState{
+		1: {started: now.Add(-time.Minute), violations: 1},
+		2: {started: now, violations: 1},
+		3: {started: now.Add(-time.Hour), bannedTill: now.Add(time.Hour)},
+	}
+	h.CleanupCaches(now)
+	if len(h.memo.items) != 1 || h.memo.items[liveKey].response != "code live" {
+		t.Fatalf("unexpected remaining mutation entries: %+v", h.memo.items)
+	}
+	if len(h.public.items) != 1 || h.public.items[2].response != "live" {
+		t.Fatalf("unexpected remaining public entries: %+v", h.public.items)
+	}
+	if len(h.limiter.users) != 1 || h.limiter.users[2] == nil || h.limiter.users[2].minSelf != 1 {
+		t.Fatal("cleanup must remove idle rate entries but preserve active quotas")
+	}
+	if len(h.limiter.abuse) != 2 || h.limiter.abuse[2] == nil || h.limiter.abuse[2].violations != 1 || !h.limiter.banned(3, now) {
+		t.Fatal("cleanup must keep an active counting window and an active long ban")
+	}
+}
+
+func TestAbuseMapCapacityPreservesBans(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	rl := rateLimiter{limits: RateConfig{SilentBanAfter: 2, SilentBanWindowSec: 60, SilentBanSec: 300}, abuse: make(map[int64]*abuseState)}
+	for id := int64(0); id < maxAbuseEntries; id++ {
+		rl.abuse[id] = &abuseState{started: now.Add(-time.Minute), bannedTill: now.Add(time.Hour)}
+	}
+	if !rl.violation(maxAbuseEntries, now) {
+		t.Fatal("an untracked violator must get a silent response at capacity")
+	}
+	if len(rl.abuse) != maxAbuseEntries {
+		t.Fatalf("abuse entries = %d, want %d", len(rl.abuse), maxAbuseEntries)
+	}
+	for id := int64(0); id < maxAbuseEntries; id++ {
+		if !rl.banned(id, now) {
+			t.Fatalf("active ban %d was evicted", id)
+		}
+	}
+	rl.abuse[0].bannedTill = now
+	if rl.violation(maxAbuseEntries, now) {
+		t.Fatal("expired state should free capacity for a new counting window")
+	}
+	if len(rl.abuse) != maxAbuseEntries || rl.abuse[maxAbuseEntries] == nil {
+		t.Fatal("new violation was not tracked after freeing an expired ban")
+	}
+}
+
+func TestMemoMapsStayBounded(t *testing.T) {
+	const limit = 10_000
+	now := time.Unix(1_700_000_000, 0)
+	var mutations mutationMemo
+	var public publicMemo
+
+	for i := 0; i <= limit; i++ {
+		entryNow := now.Add(time.Duration(i) * time.Nanosecond)
+		mutations.put(mutationMemoKey{from: int64(i), op: "p", arg: fmt.Sprint(i)}, "prefs", entryNow)
+		public.put(int64(i), "info gh=user", entryNow)
+	}
+
+	if got := len(mutations.items); got > limit {
+		t.Fatalf("mutation memo grew to %d entries, limit %d", got, limit)
+	}
+	if got := len(public.items); got > limit {
+		t.Fatalf("public memo grew to %d entries, limit %d", got, limit)
+	}
+	if got, ok := mutations.get(mutationMemoKey{from: limit, op: "p", arg: fmt.Sprint(limit)}, now); !ok || got != "prefs" {
+		t.Fatalf("latest mutation entry = %q, %v; want prefs, hit", got, ok)
+	}
+	if got, ok := public.get(limit, now); !ok || got != "info gh=user" {
+		t.Fatalf("latest public entry = %q, %v; want info, hit", got, ok)
+	}
+	if _, ok := mutations.items[mutationMemoKey{from: 0, op: "p", arg: "0"}]; ok {
+		t.Fatal("oldest mutation entry was not evicted")
+	}
+	if _, ok := public.items[0]; ok {
+		t.Fatal("oldest public entry was not evicted")
+	}
+}
+
+func TestMemoRefreshAtCapacityDoesNotEvictAnotherEntry(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var mutations mutationMemo
+	var public publicMemo
+	for id := int64(0); id < maxMemoEntries; id++ {
+		mutations.put(mutationMemoKey{from: id, op: "l"}, "old", now)
+		public.put(id, "old", now)
+	}
+	mutations.put(mutationMemoKey{from: 0, op: "l"}, "refreshed", now.Add(time.Second))
+	public.put(0, "refreshed", now.Add(time.Second))
+	if len(mutations.items) != maxMemoEntries || len(public.items) != maxMemoEntries {
+		t.Fatal("refreshing an existing entry evicted an unrelated entry")
+	}
+	mutations.put(mutationMemoKey{from: maxMemoEntries, op: "l"}, "new", now.Add(time.Second))
+	public.put(maxMemoEntries, "new", now.Add(time.Second))
+	if got, _ := mutations.get(mutationMemoKey{from: 0, op: "l"}, now.Add(time.Second)); got != "refreshed" {
+		t.Fatal("refreshed mutation entry was evicted before an older entry")
+	}
+	if got, _ := public.get(0, now.Add(time.Second)); got != "refreshed" {
+		t.Fatal("refreshed public entry was evicted before an older entry")
+	}
+}
+
+func TestCleanupCachesConcurrentWithRequests(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	h := New(nil, nil, "", RateConfig{SelfLookupPerMin: 100, SilentBanAfter: 2, SilentBanWindowSec: 60, SilentBanSec: 300})
+	var workers sync.WaitGroup
+	for worker := 0; worker < 8; worker++ {
+		workers.Add(1)
+		go func(worker int) {
+			defer workers.Done()
+			for i := 0; i < 200; i++ {
+				id := int64(worker*200 + i)
+				key := mutationMemoKey{from: id, op: "p"}
+				h.memo.put(key, "prefs", now)
+				h.public.put(id, "info", now)
+				h.memo.get(key, now)
+				h.public.get(id, now)
+				h.limiter.allowSelfLookup(id, now)
+				h.limiter.violation(id, now)
+				h.limiter.banned(id, now)
+				h.CleanupCaches(now)
+				h.memo.clear(id)
+				h.public.clear(id)
+			}
+		}(worker)
+	}
+	workers.Wait()
+	h.CleanupCaches(now.Add(25 * time.Hour))
+	if len(h.memo.items) != 0 || len(h.public.items) != 0 || len(h.limiter.users) != 0 || len(h.limiter.abuse) != 0 {
+		t.Fatal("expired entries remained after concurrent traffic and cleanup")
 	}
 }

@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/tecxz5/gh-heatmap-backend/internal/store"
-	"github.com/tecxz5/gh-heatmap-backend/internal/wakatime"
+	"github.com/nonFeature/heatbot/internal/store"
+	"github.com/nonFeature/heatbot/internal/wakatime"
 )
 
 type fakeWakatime struct {
@@ -44,7 +44,7 @@ func TestLinkWakatimeStoresPublicID(t *testing.T) {
 // Все коды ошибок — однословные, как у остального протокола.
 func TestLinkWakatimeErrors(t *testing.T) {
 	h, _ := newHandler(t)
-	h.Wakatime = &fakeWakatime{err: wakatime.ErrInvalidKey}
+	h.Wakatime = &fakeWakatime{err: wakatime.ErrInvalidToken}
 	if got := h.Handle(context.Background(), 1001, "w k"); got != "err key" {
 		t.Fatalf("invalid key: %q", got)
 	}

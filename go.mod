@@ -1,6 +1,6 @@
-module github.com/tecxz5/gh-heatmap-backend
+module github.com/nonFeature/heatbot
 
-go 1.27.0
+go 1.27.4
 
 require (
 	github.com/mymmrac/telego v1.14.0
