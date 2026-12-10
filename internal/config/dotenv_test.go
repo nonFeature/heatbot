@@ -102,8 +102,8 @@ func TestLoadIgnoresUnknownKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if cfg.ClientID != "" || cfg.DBPepper != "" {
-		t.Fatalf("unexpected values: %q %q", cfg.ClientID, cfg.DBPepper)
+	if cfg.DBPepper != "" {
+		t.Fatalf("unexpected DB pepper: %q", cfg.DBPepper)
 	}
 	if cfg.LookupPerMin != 7 || cfg.SelfLookupPerMin != 8 || cfg.UniqueLookupPerDay != 9 || cfg.LinkPerMin != 10 {
 		t.Fatalf("configured limits: %+v", cfg)

@@ -13,15 +13,14 @@ import (
 
 	"github.com/nonFeature/heatbot/internal/bot"
 	"github.com/nonFeature/heatbot/internal/config"
-	"github.com/nonFeature/heatbot/internal/githubapi"
 	"github.com/nonFeature/heatbot/internal/inline"
+	"github.com/nonFeature/heatbot/internal/oauthbridge"
 	"github.com/nonFeature/heatbot/internal/stats"
 	"github.com/nonFeature/heatbot/internal/store"
-	"github.com/nonFeature/heatbot/internal/wakatime"
 )
 
 const (
-	cleanupInterval      = 10 * time.Minute
+	statsInterval        = 10 * time.Minute
 	cacheCleanupInterval = time.Minute
 )
 
@@ -33,7 +32,7 @@ func main() {
 		log.Error("config", "err", err)
 		os.Exit(1)
 	}
-	log.Info("config", "env_file", cfg.EnvFile, "env_keys", cfg.EnvKeys, "db", cfg.DBPath, "oauth", cfg.ClientID != "")
+	log.Info("config", "env_file", cfg.EnvFile, "env_keys", cfg.EnvKeys, "db", cfg.DBPath, "oauth", cfg.OAuthBridgeURL != "")
 	if cfg.DBPepper == "" {
 		log.Error("DB_PEPPER is required (generate with: openssl rand -hex 32)")
 		os.Exit(1)
@@ -46,8 +45,7 @@ func main() {
 	}
 	defer st.Close()
 
-	gh := githubapi.New()
-	handler := inline.New(st, gh, cfg.ClientID, inline.RateConfig{
+	handler := inline.New(st, inline.RateConfig{
 		LookupPerMin:       cfg.LookupPerMin,
 		SelfLookupPerMin:   cfg.SelfLookupPerMin,
 		UniqueLookupPerDay: cfg.UniqueLookupPerDay,
@@ -56,15 +54,17 @@ func main() {
 		SilentBanWindowSec: cfg.SilentBanWindowSec,
 		SilentBanSec:       cfg.SilentBanSec,
 	})
-	handler.Wakatime = wakatime.New()
+	if cfg.OAuthBridgeURL != "" {
+		handler.Bridge = oauthbridge.New(cfg.OAuthBridgeURL, cfg.OAuthBridgeSecret)
+	}
 	handler.Log = log
 	b, err := bot.New(cfg, handler, log)
 	if err != nil {
 		log.Error("bot init", "err", err)
 		os.Exit(1)
 	}
-	if cfg.ClientID == "" {
-		log.Warn("GITHUB_CLIENT_ID is empty: linking answers err disabled")
+	if cfg.OAuthBridgeURL == "" {
+		log.Warn("OAUTH_BRIDGE_URL is empty: linking answers err disabled")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -95,16 +95,8 @@ func main() {
 	cleanupWG.Add(1)
 	go func() {
 		defer cleanupWG.Done()
-		runCleanup := func() {
-			if n, err := st.CleanupExpired(time.Now().Unix()); err != nil {
-				log.Warn("cleanup expired", "err", err)
-			} else if n > 0 {
-				log.Info("cleanup expired", "deleted", n)
-			}
-		}
-		runCleanup()
 		handler.CleanupCaches(time.Now())
-		ticker := time.NewTicker(cleanupInterval)
+		ticker := time.NewTicker(statsInterval)
 		defer ticker.Stop()
 		cacheTicker := time.NewTicker(cacheCleanupInterval)
 		defer cacheTicker.Stop()
@@ -113,7 +105,6 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				runCleanup()
 				runStats()
 			case now := <-cacheTicker.C:
 				handler.CleanupCaches(now)

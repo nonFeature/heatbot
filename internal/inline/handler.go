@@ -4,9 +4,7 @@ package inline
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
-	"fmt"
 	"log/slog"
 	"regexp"
 	"strconv"
@@ -14,17 +12,16 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nonFeature/heatbot/internal/githubapi"
+	"github.com/nonFeature/heatbot/internal/oauthbridge"
 	"github.com/nonFeature/heatbot/internal/store"
-	"github.com/nonFeature/heatbot/internal/wakatime"
 )
 
 const (
-	PendingTTL      = 15 * time.Minute
-	maxRateEntries  = 10_000
-	maxMemoEntries  = 10_000
-	maxAbuseEntries = 10_000
-	publicMemoTTL   = 5 * time.Second
+	maxRateEntries   = 10_000
+	maxMemoEntries   = 10_000
+	maxAbuseEntries  = 10_000
+	publicMemoTTL    = 5 * time.Second
+	ownerLockStripes = 256
 )
 
 const SilentTimeout = "\x00silent_timeout"
@@ -41,15 +38,22 @@ type RateConfig struct {
 
 var loginRe = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`)
 
-// GitHub — то, что нужно от GitHub API (в тестах подменяется).
-type GitHub interface {
-	StartDeviceFlow(ctx context.Context, clientID string) (githubapi.DeviceCode, error)
-	PollDeviceFlow(ctx context.Context, clientID, deviceCode string) (string, error)
+// OAuthBridge is the bot-only transport to the public callback Worker.
+type OAuthBridge interface {
+	Start(ctx context.Context, ownerKey, provider string) (string, error)
+	Result(ctx context.Context, ownerKey string) (OAuthResult, error)
+	Acknowledge(ctx context.Context, ownerKey, flowID string) error
+	Cancel(ctx context.Context, ownerKey, provider string) error
 }
 
-type Wakatime interface {
-	CurrentUserID(ctx context.Context, accessToken string) (string, error)
-}
+type OAuthResult = oauthbridge.Result
+
+var (
+	ErrOAuthBridgeBusy     = oauthbridge.ErrBusy
+	ErrOAuthBridgeDisabled = oauthbridge.ErrDisabled
+)
+
+var wakaUUIDRe = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 type userRate struct {
 	minStart   time.Time
@@ -317,15 +321,14 @@ func (m *mutationMemo) clear(from int64) {
 }
 
 type Handler struct {
-	Store    *store.Store
-	GitHub   GitHub
-	Wakatime Wakatime
-	ClientID string
-	Now      func() time.Time
-	Log      *slog.Logger
-	limiter  rateLimiter
-	memo     mutationMemo
-	public   publicMemo
+	Store   *store.Store
+	Bridge  OAuthBridge
+	Now     func() time.Time
+	Log     *slog.Logger
+	limiter rateLimiter
+	memo    mutationMemo
+	public  publicMemo
+	owners  [ownerLockStripes]sync.Mutex
 }
 
 type publicMemoEntry struct {
@@ -407,6 +410,11 @@ func (h *Handler) now() time.Time {
 	return time.Now()
 }
 
+// ownerLock serializes an owner's OAuth lifecycle without an unbounded lock map.
+func (h *Handler) ownerLock(from int64) *sync.Mutex {
+	return &h.owners[uint64(from)%uint64(len(h.owners))]
+}
+
 func (h *Handler) memoGet(from int64, op, arg string) (string, bool) {
 	return h.memo.get(mutationMemoKey{from: from, op: op, arg: arg}, h.now())
 }
@@ -415,19 +423,8 @@ func (h *Handler) memoPut(from int64, op, arg, response string) {
 	h.memo.put(mutationMemoKey{from: from, op: op, arg: arg}, response, h.now())
 }
 
-// answerCode превращает ошибку GitHub в код протокола и пишет причину в лог.
-func (h *Handler) answerCode(step string, err error) string {
-	if h.Log != nil {
-		h.Log.Error("github", "step", step, "err", err)
-	}
-	if strings.Contains(err.Error(), "rate limit") {
-		return "err ratelimit"
-	}
-	return "err github"
-}
-
-func New(st *store.Store, gh GitHub, clientID string, limits RateConfig) *Handler {
-	return &Handler{Store: st, GitHub: gh, ClientID: clientID, Now: time.Now, limiter: rateLimiter{limits: limits}}
+func New(st *store.Store, limits RateConfig) *Handler {
+	return &Handler{Store: st, Now: time.Now, limiter: rateLimiter{limits: limits}}
 }
 
 // CleanupCaches frees expired in-memory entries without touching stored profiles.
@@ -459,16 +456,12 @@ func (h *Handler) Handle(ctx context.Context, from int64, query string) string {
 	}
 	switch strings.ToLower(fields[0]) {
 	case "l":
-		// Логин больше не спрашиваем: его вернёт OAuth-приложение после подтверждения.
-		// Старые клиенты присылали «l <login>» — лишний аргумент просто игнорируем.
+		// Логин вернёт OAuth-приложение после подтверждения; хвост — nonce для inline-кеша.
 		return h.Link(ctx, from)
-	case "w":
-		if len(fields) < 2 {
-			return "err token"
-		}
-		return h.LinkWakatime(ctx, from, fields[1])
+	case "wa":
+		return h.LinkWakatimeOAuth(ctx, from)
 	case "dw":
-		return h.UnlinkWakatime(from)
+		return h.unlinkWakatime(ctx, from)
 	case "u":
 		// Без id — свой профиль: from уже есть. «u - <nonce>» — то же
 		// самое, но с хвостом против кеша; прочерк не спутать с id.
@@ -478,7 +471,7 @@ func (h *Handler) Handle(ctx context.Context, from int64, query string) string {
 		}
 		return h.LookupAll(ctx, from, raw)
 	case "d":
-		return h.Unlink(from)
+		return h.unlink(ctx, from)
 	case "p":
 		if len(fields) < 2 {
 			return "err prefs"
@@ -490,169 +483,87 @@ func (h *Handler) Handle(ctx context.Context, from int64, query string) string {
 	}
 }
 
-// Link — «l»: заявка + код device flow для автора запроса. Логин не спрашиваем:
-// OAuth-приложение само вернёт его из GET /user после подтверждения кода.
+// Link — «l»: callback URL для автора запроса.
+// Логин всегда проверяется у GitHub, а не берётся из inline-запроса.
 func (h *Handler) Link(ctx context.Context, from int64) string {
+	lock := h.ownerLock(from)
+	lock.Lock()
+	defer lock.Unlock()
 	if response, ok := h.memoGet(from, "l", ""); ok {
 		return response
 	}
-	if h.ClientID == "" {
+	if h.Bridge == nil {
 		return "err disabled"
 	}
 	current, currentErr := h.Store.Get(from)
+	if currentErr != nil && !errors.Is(currentErr, store.ErrNotFound) {
+		return "err db"
+	}
 	if currentErr == nil && current.Verified() {
 		return "err already"
-	}
-	// Пока код жив, повторное «l» отдаёт ту же пару: новый device_code сделал бы
-	// только что введённый код недействительным.
-	if currentErr == nil && current.State == store.StatePending && current.DeviceCode != "" && current.UserCode != "" && current.CodeExpiry > h.Now().Unix() {
-		return codeAnswer(current.UserCode, current.VerifyURI)
 	}
 	if !h.limiter.allowLink(from, h.Now()) {
 		return h.limited(from, "err ratelimit")
 	}
-
-	dev, err := h.GitHub.StartDeviceFlow(ctx, h.ClientID)
-	if err != nil {
-		return h.answerCode("device", err)
-	}
-	uri := dev.VerificationURI
-	interval := int64(dev.Interval)
-	if interval <= 0 {
-		interval = 5
-	}
-	if err := h.Store.StartPending(from, dev.DeviceCode, dev.UserCode, uri, interval, PendingTTL); err != nil {
-		return "err db"
-	}
-	h.memo.clear(from)
-	h.public.clear(from)
-	if h.Log != nil {
-		h.Log.Info("oauth start", "expires_min", int64(PendingTTL/time.Minute))
-	}
-	response := codeAnswer(dev.UserCode, uri)
+	response := h.startOAuthBridge(ctx, from, "github")
 	h.memoPut(from, "l", "", response)
 	return response
 }
 
-// codeAnswer — формат ответа: код и ссылка на страницу ввода, как её отдал GitHub.
-func codeAnswer(userCode, uri string) string {
-	if uri == "" {
-		uri = "https://github.com/login/device"
+func (h *Handler) LinkWakatimeOAuth(ctx context.Context, from int64) string {
+	lock := h.ownerLock(from)
+	lock.Lock()
+	defer lock.Unlock()
+	current, err := h.Store.Get(from)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return "err db"
 	}
-	return fmt.Sprintf("code %s %s", userCode, uri)
-}
-
-// LinkWakatime принимает OAuth-токен, проверяет его в WakaTime и сохраняет только публичный UUID.
-func (h *Handler) LinkWakatime(ctx context.Context, from int64, accessToken string) string {
-	accessToken = strings.TrimSpace(accessToken)
-	if accessToken == "" {
-		return "err token"
+	if err == nil && current.WakatimeID != "" {
+		return "wakatime " + current.WakatimeID
 	}
-	tokenHash := fmt.Sprintf("%x", sha256.Sum256([]byte(accessToken)))
-	if response, ok := h.memoGet(from, "w", tokenHash); ok {
+	if h.Bridge == nil {
+		return "err disabled"
+	}
+	if response, ok := h.memoGet(from, "wa", ""); ok {
 		return response
 	}
 	if !h.limiter.allowLink(from, h.Now()) {
 		return h.limited(from, "err ratelimit")
 	}
-	if h.Wakatime == nil {
-		return "err disabled"
-	}
-	id, err := h.Wakatime.CurrentUserID(ctx, accessToken)
-	if err != nil {
-		switch {
-		case errors.Is(err, wakatime.ErrInvalidToken):
-			return "err key"
-		case errors.Is(err, wakatime.ErrRateLimit):
-			return "err ratelimit"
-		default:
-			return "err wakatime"
-		}
-	}
-	if err := h.Store.SetWakatime(from, id); err != nil {
-		return "err db"
-	}
-	h.memo.clear(from)
-	h.public.clear(from)
-	response := "wakatime " + id
-	h.memoPut(from, "w", id, response)
+	response := h.startOAuthBridge(ctx, from, "wakatime")
+	h.memoPut(from, "wa", "", response)
 	return response
 }
 
-// pendingAnswer — «pending <минут до истечения кода>».
-func pendingAnswer(expiry, now int64) string {
-	left := (expiry - now) / 60
-	if left < 0 {
-		left = 0
-	}
-	return fmt.Sprintf("pending %d", left)
-}
-
-// advancePending — один тик device flow по живой pending-заявке: опрос GitHub с
-// троттлингом (NextPoll), slow_down растягивает интервал, просроченная заявка
-// снимается через ExpirePending (WakaTime/prefs записи при этом не трогаются).
-// activated=true — заявка только что подтвердилась, логин уже в базе.
-func (h *Handler) advancePending(ctx context.Context, from int64, current store.User) (answer string, activated bool) {
-	now := h.Now().Unix()
-	if current.CodeExpiry < now {
-		_ = h.Store.ExpirePending(from, now)
-		return "err expired", false
-	}
-	// GitHub нельзя опрашивать чаще разрешённого: он отвечает slow_down и не отдаёт токен.
-	if current.NextPoll > now {
-		return pendingAnswer(current.CodeExpiry, now), false
-	}
-	interval := current.PollInterval
-	if interval <= 0 {
-		interval = 5
-	}
-	login, err := h.GitHub.PollDeviceFlow(ctx, h.ClientID, current.DeviceCode)
-	if errors.Is(err, githubapi.ErrSlowDown) {
-		interval += 5
-		h.Store.SetPoll(from, interval, now+interval)
-		if h.Log != nil {
-			h.Log.Info("oauth slow_down", "interval", interval)
-		}
-		return "pending slow", false
-	}
-	if errors.Is(err, githubapi.ErrExpired) {
-		// GitHub сообщил о смерти кода раньше нашего срока: считаем заявку просроченной.
-		_ = h.Store.ExpirePending(from, current.CodeExpiry+1)
-		return "err expired", false
-	}
-	if errors.Is(err, githubapi.ErrPending) {
-		h.Store.SetPoll(from, interval, now+interval)
-		if h.Log != nil {
-			h.Log.Info("oauth pending", "left_s", current.CodeExpiry-now)
-		}
-		return pendingAnswer(current.CodeExpiry, now), false
-	}
+func (h *Handler) startOAuthBridge(ctx context.Context, from int64, provider string) string {
+	authorizationURL, err := h.Bridge.Start(ctx, h.Store.OAuthOwnerKey(from), provider)
 	if err != nil {
-		return h.answerCode("poll", err), false
-	}
-	// Логин пришёл из GET /user по токену, который выдал GitHub: это и есть владелец аккаунта.
-	login = strings.TrimSpace(login)
-	if !loginRe.MatchString(login) {
-		_ = h.Store.ExpirePending(from, current.CodeExpiry+1)
-		if h.Log != nil {
-			h.Log.Error("oauth login invalid")
+		switch {
+		case errors.Is(err, ErrOAuthBridgeBusy):
+			return "err busy"
+		case errors.Is(err, ErrOAuthBridgeDisabled):
+			return "err disabled"
+		default:
+			if h.Log != nil {
+				h.Log.Warn("oauth bridge start failed", "provider", provider, "err", err)
+			}
+			if provider == "github" {
+				return "err github"
+			}
+			return "err wakatime"
 		}
-		return "err github", false
 	}
-	if err := h.Store.Activate(from, login); err != nil {
-		return "err db", false
+	if !oauthbridge.ValidAuthorizationURL(provider, authorizationURL) {
+		if h.Log != nil {
+			h.Log.Error("oauth bridge returned invalid authorization URL", "provider", provider)
+		}
+		return "err oauth"
 	}
-	if h.Log != nil {
-		h.Log.Info("oauth confirmed")
-	}
-	return "login " + login, true
+	h.memo.clear(from)
+	return "auth " + authorizationURL
 }
 
-// LookupAll — «u [id]»: профиль одной строкой, «info gh=… wk=… prefs=…»,
-// пустые поля не печатаются. Без id — свой, с id — чужой. Чужой режется
-// 30/мин и 200 id/сутки и на превышении молчит (none); свой — 20/мин и
-// отвечает err ratelimit. Свой профиль двигает device flow: pending/err,
-// после подтверждения — сразу info.
+// LookupAll — «u [tg_id]»: профиль и результат callback для автора запроса.
 func (h *Handler) LookupAll(ctx context.Context, from int64, raw string) string {
 	id, err := strconv.ParseInt(strings.TrimPrefix(raw, "@"), 10, 64)
 	if err != nil {
@@ -664,6 +575,9 @@ func (h *Handler) LookupAll(ctx context.Context, from int64, raw string) string 
 	}
 	self := from == id
 	if self {
+		lock := h.ownerLock(from)
+		lock.Lock()
+		defer lock.Unlock()
 		if !h.limiter.allowSelfLookup(from, h.Now()) {
 			return h.limited(from, "err ratelimit")
 		}
@@ -685,15 +599,16 @@ func (h *Handler) LookupAll(ctx context.Context, from int64, raw string) string 
 	} else {
 		user, err = h.Store.GetPublic(id)
 	}
-	if self && err == nil && user.State == store.StatePending && user.DeviceCode != "" {
-		answer, activated := h.advancePending(ctx, id, user)
-		if !activated {
+	if self && h.Bridge != nil {
+		answer, completed, handled := h.advanceOAuthBridge(ctx, from)
+		if handled && !completed {
 			return answer
 		}
-		if user, err = h.Store.Get(id); err != nil {
-			return "none"
+		if completed {
+			user, err = h.Store.Get(id)
 		}
-	} else if err != nil {
+	}
+	if err != nil {
 		return "none"
 	}
 	login, waka, prefs := "", "", ""
@@ -711,6 +626,72 @@ func (h *Handler) LookupAll(ctx context.Context, from int64, raw string) string 
 		h.public.put(id, response, h.now())
 	}
 	return response
+}
+
+func (h *Handler) advanceOAuthBridge(ctx context.Context, from int64) (answer string, completed, handled bool) {
+	ownerKey := h.Store.OAuthOwnerKey(from)
+	result, err := h.Bridge.Result(ctx, ownerKey)
+	if err != nil {
+		if h.Log != nil {
+			h.Log.Warn("oauth bridge result failed", "err", err)
+		}
+		return "err bridge", false, true
+	}
+	switch result.Status {
+	case "idle":
+		return "", false, false
+	case "pending":
+		return "pending", false, true
+	case "error":
+		h.memo.clear(from)
+		_ = h.Bridge.Acknowledge(ctx, ownerKey, result.FlowID)
+		switch result.Error {
+		case "expired":
+			return "err expired", false, true
+		case "denied":
+			return "err denied", false, true
+		case "provider":
+			if result.Provider == "github" {
+				return "err github", false, true
+			}
+			return "err wakatime", false, true
+		default:
+			return "err oauth", false, true
+		}
+	case "complete":
+		h.memo.clear(from)
+		switch result.Provider {
+		case "github":
+			login := result.Identity
+			if !loginRe.MatchString(login) {
+				_ = h.Bridge.Acknowledge(ctx, ownerKey, result.FlowID)
+				return "err github", false, true
+			}
+			if err := h.Store.ActivateOAuth(from, login); err != nil {
+				return "err db", false, true
+			}
+		case "wakatime":
+			id := result.Identity
+			if !wakaUUIDRe.MatchString(id) {
+				_ = h.Bridge.Acknowledge(ctx, ownerKey, result.FlowID)
+				return "err wakatime", false, true
+			}
+			if err := h.Store.SetWakatime(from, id); err != nil {
+				return "err db", false, true
+			}
+		default:
+			_ = h.Bridge.Acknowledge(ctx, ownerKey, result.FlowID)
+			return "err oauth", false, true
+		}
+		h.memo.clear(from)
+		h.public.clear(from)
+		if err := h.Bridge.Acknowledge(ctx, ownerKey, result.FlowID); err != nil && h.Log != nil {
+			h.Log.Warn("oauth bridge acknowledgement failed", "err", err)
+		}
+		return "", true, true
+	default:
+		return "err oauth", false, true
+	}
 }
 
 // formatInfo — только непустые поля с ключами: парсер не сдвинется,
@@ -734,11 +715,24 @@ func formatInfo(login, waka, prefs string) string {
 
 // Unlink — «d»: снимает GitHub, WakaTime не трогает.
 func (h *Handler) Unlink(from int64) string {
+	return h.unlink(context.Background(), from)
+}
+
+func (h *Handler) unlink(ctx context.Context, from int64) string {
+	lock := h.ownerLock(from)
+	lock.Lock()
+	defer lock.Unlock()
 	if response, ok := h.memoGet(from, "d", ""); ok {
 		return response
 	}
 	current, err := h.Store.Get(from)
 	if errors.Is(err, store.ErrNotFound) || (err == nil && current.Login == "") {
+		if h.Bridge != nil {
+			if err := h.Bridge.Cancel(ctx, h.Store.OAuthOwnerKey(from), "github"); err != nil {
+				return "err bridge"
+			}
+			h.memo.clear(from)
+		}
 		response := "err none"
 		h.memoPut(from, "d", "", response)
 		return response
@@ -748,6 +742,11 @@ func (h *Handler) Unlink(from int64) string {
 	}
 	if !h.limiter.allowLink(from, h.Now()) {
 		return h.limited(from, "err ratelimit")
+	}
+	if h.Bridge != nil {
+		if err := h.Bridge.Cancel(ctx, h.Store.OAuthOwnerKey(from), "github"); err != nil {
+			return "err bridge"
+		}
 	}
 	if err := h.Store.UnlinkGitHub(from); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -765,11 +764,24 @@ func (h *Handler) Unlink(from int64) string {
 
 // UnlinkWakatime — «dw»: снимает WakaTime, GitHub не трогает.
 func (h *Handler) UnlinkWakatime(from int64) string {
+	return h.unlinkWakatime(context.Background(), from)
+}
+
+func (h *Handler) unlinkWakatime(ctx context.Context, from int64) string {
+	lock := h.ownerLock(from)
+	lock.Lock()
+	defer lock.Unlock()
 	if response, ok := h.memoGet(from, "dw", ""); ok {
 		return response
 	}
 	current, err := h.Store.Get(from)
 	if errors.Is(err, store.ErrNotFound) || (err == nil && current.WakatimeID == "") {
+		if h.Bridge != nil {
+			if err := h.Bridge.Cancel(ctx, h.Store.OAuthOwnerKey(from), "wakatime"); err != nil {
+				return "err bridge"
+			}
+			h.memo.clear(from)
+		}
 		response := "err none"
 		h.memoPut(from, "dw", "", response)
 		return response
@@ -779,6 +791,11 @@ func (h *Handler) UnlinkWakatime(from int64) string {
 	}
 	if !h.limiter.allowLink(from, h.Now()) {
 		return h.limited(from, "err ratelimit")
+	}
+	if h.Bridge != nil {
+		if err := h.Bridge.Cancel(ctx, h.Store.OAuthOwnerKey(from), "wakatime"); err != nil {
+			return "err bridge"
+		}
 	}
 	if err := h.Store.UnlinkWakatime(from); err != nil {
 		return "err none"

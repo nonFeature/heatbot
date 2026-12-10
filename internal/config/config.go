@@ -2,19 +2,22 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // Config — минимум, который нужен инлайн-боту.
 type Config struct {
-	Token    string // BOT_TOKEN
-	DBPath   string // DB_PATH
-	DBPepper string // DB_PEPPER — секретный ключ для HMAC и шифрования базы
-	ClientID string // GITHUB_CLIENT_ID — OAuth App с device flow
-	StatsDir string // STATS_DIR — каталог файлов сессий статистики
+	Token             string // BOT_TOKEN
+	DBPath            string // DB_PATH
+	DBPepper          string // DB_PEPPER — секретный ключ для HMAC и шифрования базы
+	OAuthBridgeURL    string // OAUTH_BRIDGE_URL — публичный Cloudflare Worker
+	OAuthBridgeSecret string // OAUTH_BRIDGE_SECRET — bearer secret для bot-only API
+	StatsDir          string // STATS_DIR — каталог файлов сессий статистики
 
 	LookupPerMin       int // RATE_LOOKUP_PER_MIN
 	SelfLookupPerMin   int // RATE_SELF_LOOKUP_PER_MIN
@@ -43,13 +46,29 @@ func Load() (*Config, error) {
 	}
 
 	cfg := &Config{
-		Token:    strings.TrimSpace(os.Getenv("BOT_TOKEN")),
-		DBPath:   envOr("DB_PATH", "gh-heatmap.db"),
-		DBPepper: strings.TrimSpace(os.Getenv("DB_PEPPER")),
-		ClientID: strings.TrimSpace(os.Getenv("GITHUB_CLIENT_ID")),
-		StatsDir: envOr("STATS_DIR", "stats"),
-		EnvFile:  envFile,
-		EnvKeys:  envKeys,
+		Token:             strings.TrimSpace(os.Getenv("BOT_TOKEN")),
+		DBPath:            envOr("DB_PATH", "gh-heatmap.db"),
+		DBPepper:          strings.TrimSpace(os.Getenv("DB_PEPPER")),
+		OAuthBridgeURL:    os.Getenv("OAUTH_BRIDGE_URL"),
+		OAuthBridgeSecret: strings.TrimSpace(os.Getenv("OAUTH_BRIDGE_SECRET")),
+		StatsDir:          envOr("STATS_DIR", "stats"),
+		EnvFile:           envFile,
+		EnvKeys:           envKeys,
+	}
+	if (cfg.OAuthBridgeURL == "") != (cfg.OAuthBridgeSecret == "") {
+		return nil, fmt.Errorf("OAUTH_BRIDGE_URL and OAUTH_BRIDGE_SECRET must be set together")
+	}
+	if cfg.OAuthBridgeURL != "" {
+		bridgeURL, parseErr := url.Parse(cfg.OAuthBridgeURL)
+		unsafeWhitespace := strings.IndexFunc(cfg.OAuthBridgeURL, func(r rune) bool {
+			return unicode.IsSpace(r) || unicode.IsControl(r)
+		}) >= 0
+		if parseErr != nil || unsafeWhitespace || bridgeURL.Scheme != "https" ||
+			bridgeURL.Host == "" || bridgeURL.Hostname() == "" || bridgeURL.User != nil ||
+			bridgeURL.Path != "" || bridgeURL.RawPath != "" || bridgeURL.RawQuery != "" ||
+			bridgeURL.ForceQuery || strings.Contains(cfg.OAuthBridgeURL, "#") || bridgeURL.Opaque != "" {
+			return nil, fmt.Errorf("OAUTH_BRIDGE_URL must be an https origin without credentials, path, query, fragment, or whitespace")
+		}
 	}
 	var err error
 	if cfg.LookupPerMin, err = requiredEnvInt("RATE_LOOKUP_PER_MIN"); err != nil {

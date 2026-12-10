@@ -211,6 +211,14 @@ func TestGetMeRetryAndAuthFail(t *testing.T) {
 	})
 }
 
+func TestCommandTagTracksWakatimeOAuth(t *testing.T) {
+	for _, query := range []string{"wa", "WA nonce", " wa nonce "} {
+		if got := commandTag(query); got != "wa" {
+			t.Fatalf("commandTag(%q) = %q, want wa", query, got)
+		}
+	}
+}
+
 func TestSanitizeErrMasksToken(t *testing.T) {
 	b := &Bot{scrubber: strings.NewReplacer("12345:SECRET", "<token>")}
 	got := b.sanitizeErr(errors.New(`Post "https://api.telegram.org/bot12345:SECRET/getUpdates": EOF`))

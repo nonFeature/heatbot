@@ -257,8 +257,8 @@ func commandTag(query string) string {
 	switch strings.ToLower(fields[0]) {
 	case "l":
 		return "l"
-	case "w":
-		return "w"
+	case "wa":
+		return "wa"
 	case "dw":
 		return "dw"
 	case "u":

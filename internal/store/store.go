@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"io"
 	"strings"
@@ -18,7 +19,6 @@ import (
 )
 
 const (
-	StatePending  = "pending"
 	StateVerified = "verified"
 	StateWakatime = "wakatime" // только WakaTime, без GitHub
 	StatePrefs    = "prefs"    // только настройки кастомизации, без привязок
@@ -32,18 +32,12 @@ var (
 // User — одна запись пользователя: Telegram ↔ GitHub и/или WakaTime UUID.
 // В базе поля хранятся в хэшированном/шифрованном виде.
 type User struct {
-	TGID         int64
-	Login        string
-	WakatimeID   string
-	Prefs        string
-	State        string
-	DeviceCode   string
-	UserCode     string
-	VerifyURI    string
-	PollInterval int64
-	NextPoll     int64
-	CodeExpiry   int64
-	VerifiedAt   int64
+	TGID       int64
+	Login      string
+	WakatimeID string
+	Prefs      string
+	State      string
+	VerifiedAt int64
 }
 
 func (u User) Verified() bool { return u.State == StateVerified }
@@ -107,6 +101,12 @@ func (s *Store) tgHMAC(tgID int64) []byte {
 	mac := hmac.New(sha256.New, s.indexKey[:])
 	_, _ = mac.Write(b[:])
 	return mac.Sum(nil)
+}
+
+// OAuthOwnerKey returns a stable pseudonymous key for external OAuth state.
+// The raw Telegram ID is never sent to the bridge.
+func (s *Store) OAuthOwnerKey(tgID int64) string {
+	return hex.EncodeToString(s.tgHMAC(tgID))
 }
 
 func (s *Store) loginHMAC(login string) []byte {
@@ -187,12 +187,6 @@ CREATE TABLE IF NOT EXISTS users (
   login_hmac    BLOB    NOT NULL DEFAULT x'',
   login_enc     BLOB    NOT NULL DEFAULT x'',
   state         TEXT    NOT NULL,
-  device_enc    BLOB    NOT NULL DEFAULT x'',
-  user_code_enc BLOB    NOT NULL DEFAULT x'',
-  verify_uri    TEXT    NOT NULL DEFAULT '',
-  poll_interval INTEGER NOT NULL DEFAULT 0,
-  next_poll     INTEGER NOT NULL DEFAULT 0,
-  code_expires  INTEGER NOT NULL DEFAULT 0,
   verified_at   INTEGER NOT NULL DEFAULT 0,
   wakatime_enc  BLOB    NOT NULL DEFAULT x'',
   wakatime_hmac BLOB    NOT NULL DEFAULT x'',
@@ -206,12 +200,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS users_wakatime_hmac_unique ON users(wakatime_h
 // Get — запись по Telegram ID.
 func (s *Store) Get(tgID int64) (User, error) {
 	var u User
-	var loginEnc, devEnc, ucEnc, wkEnc, prefsEnc []byte
+	var loginEnc, wkEnc, prefsEnc []byte
 	err := s.db.QueryRow(
-		`SELECT login_enc, state, device_enc, user_code_enc, verify_uri, poll_interval, next_poll, code_expires, verified_at, wakatime_enc, prefs_enc
+		`SELECT login_enc, state, verified_at, wakatime_enc, prefs_enc
 		 FROM users WHERE tg_hmac = ?`,
 		s.tgHMAC(tgID),
-	).Scan(&loginEnc, &u.State, &devEnc, &ucEnc, &u.VerifyURI, &u.PollInterval, &u.NextPoll, &u.CodeExpiry, &u.VerifiedAt, &wkEnc, &prefsEnc)
+	).Scan(&loginEnc, &u.State, &u.VerifiedAt, &wkEnc, &prefsEnc)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrNotFound
 	}
@@ -220,12 +214,6 @@ func (s *Store) Get(tgID int64) (User, error) {
 	}
 	u.TGID = tgID
 	if u.Login, err = s.open(tgID, loginEnc); err != nil {
-		return User{}, err
-	}
-	if u.DeviceCode, err = s.open(tgID, devEnc); err != nil {
-		return User{}, err
-	}
-	if u.UserCode, err = s.open(tgID, ucEnc); err != nil {
 		return User{}, err
 	}
 	if u.WakatimeID, err = s.open(tgID, wkEnc); err != nil {
@@ -264,40 +252,9 @@ func (s *Store) GetPublic(tgID int64) (User, error) {
 	return u, nil
 }
 
-// StartPending записывает заявку с кодом device flow в шифрованном виде.
-// WakaTime UUID при этом не трогается.
-func (s *Store) StartPending(tgID int64, deviceCode, userCode, verifyURI string, interval int64, ttl time.Duration) error {
-	devEnc, err := s.seal(tgID, deviceCode)
-	if err != nil {
-		return err
-	}
-	ucEnc, err := s.seal(tgID, userCode)
-	if err != nil {
-		return err
-	}
-	now := time.Now()
-	_, err = s.db.Exec(
-		`INSERT INTO users (tg_hmac, login_hmac, login_enc, state, device_enc, user_code_enc, verify_uri, poll_interval, next_poll, code_expires, verified_at)
-		 VALUES (?, x'', x'', ?, ?, ?, ?, ?, 0, ?, 0)
-		 ON CONFLICT(tg_hmac) DO UPDATE SET
-			login_hmac = x'', login_enc = x'', state = excluded.state,
-			device_enc = excluded.device_enc, user_code_enc = excluded.user_code_enc,
-			verify_uri = excluded.verify_uri, poll_interval = excluded.poll_interval,
-			next_poll = 0, code_expires = excluded.code_expires, verified_at = 0`,
-		s.tgHMAC(tgID), StatePending, devEnc, ucEnc, verifyURI, interval, now.Add(ttl).Unix(),
-	)
-	return err
-}
-
-// SetPoll запоминает интервал опроса и время следующего разрешённого запроса к GitHub.
-func (s *Store) SetPoll(tgID, interval, nextPoll int64) {
-	_, _ = s.db.Exec(`UPDATE users SET poll_interval = ?, next_poll = ? WHERE tg_hmac = ?`, interval, nextPoll, s.tgHMAC(tgID))
-}
-
-// Activate переводит заявку в verified атомарно в транзакции.
-// Если логин уже привязан к другому TG-аккаунту (например, удалённому),
-// переносит привязку на нового владельца, не трогая чужой WakaTime UUID.
-func (s *Store) Activate(tgID int64, login string) error {
+// ActivateOAuth binds a verified callback identity, creating a profile row when needed.
+// Rebinding an existing GitHub login never disturbs that owner's WakaTime or prefs.
+func (s *Store) ActivateOAuth(tgID int64, login string) error {
 	tgKey := s.tgHMAC(tgID)
 	loginKey := s.loginHMAC(login)
 	if len(loginKey) == 0 {
@@ -313,13 +270,7 @@ func (s *Store) Activate(tgID int64, login string) error {
 		return err
 	}
 	defer tx.Rollback()
-
-	var exists int
-	err = tx.QueryRow(`SELECT 1 FROM users WHERE tg_hmac = ?`, tgKey).Scan(&exists)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
-	}
-	if err != nil {
+	if _, err := tx.Exec(`INSERT INTO users (tg_hmac, state) VALUES (?, ?) ON CONFLICT(tg_hmac) DO NOTHING`, tgKey, StatePrefs); err != nil {
 		return err
 	}
 
@@ -333,23 +284,17 @@ func (s *Store) Activate(tgID int64, login string) error {
 		return err
 	}
 
-	res, err := tx.Exec(
-		`UPDATE users SET login_hmac = ?, login_enc = ?, state = ?, verified_at = ?,
-		 device_enc = x'', user_code_enc = x'', verify_uri = '', poll_interval = 0, next_poll = 0, code_expires = 0
-		 WHERE tg_hmac = ?`,
+	if _, err := tx.Exec(
+		`UPDATE users SET login_hmac = ?, login_enc = ?, state = ?, verified_at = ? WHERE tg_hmac = ?`,
 		loginKey, loginEnc, StateVerified, time.Now().Unix(), tgKey,
-	)
-	if err != nil {
+	); err != nil {
 		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
 	}
 	return tx.Commit()
 }
 
 // SetWakatime сохраняет WakaTime UUID. Если строки ещё нет, создаёт её
-// в состоянии StateWakatime. Если есть (pending/verified), state не меняется.
+// в состоянии StateWakatime. Подтверждённая GitHub-привязка сохраняет свой state.
 // Если этот UUID уже был привязан к другому TG-аккаунту (например, удалённому),
 // переносит привязку на нового владельца, не затрагивая чужой GitHub.
 func (s *Store) SetWakatime(tgID int64, uuid string) error {
@@ -384,8 +329,8 @@ func (s *Store) SetWakatime(tgID int64, uuid string) error {
 		 ON CONFLICT(tg_hmac) DO UPDATE SET
 			wakatime_hmac = excluded.wakatime_hmac,
 			wakatime_enc  = excluded.wakatime_enc,
-			state         = CASE WHEN users.state = ? THEN ? ELSE users.state END`,
-		tgKey, StateWakatime, wkKey, enc, StatePrefs, StateWakatime,
+			state         = CASE WHEN length(users.login_hmac) = 0 THEN ? ELSE users.state END`,
+		tgKey, StateWakatime, wkKey, enc, StateWakatime,
 	); err != nil {
 		return err
 	}
@@ -406,7 +351,7 @@ func (s *Store) SetPrefs(tgID int64, prefs string) error {
 		if _, err := tx.Exec(`UPDATE users SET prefs_enc = x'' WHERE tg_hmac = ?`, key); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`DELETE FROM users WHERE tg_hmac = ? AND state = ?`, key, StatePrefs); err != nil {
+		if _, err := tx.Exec(`DELETE FROM users WHERE tg_hmac = ? AND length(login_hmac) = 0 AND length(wakatime_enc) = 0`, key); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -418,8 +363,10 @@ func (s *Store) SetPrefs(tgID int64, prefs string) error {
 	}
 	_, err = s.db.Exec(
 		`INSERT INTO users (tg_hmac, state, prefs_enc) VALUES (?, ?, ?)
-		 ON CONFLICT(tg_hmac) DO UPDATE SET prefs_enc = excluded.prefs_enc`,
-		key, StatePrefs, enc,
+		 ON CONFLICT(tg_hmac) DO UPDATE SET
+			prefs_enc = excluded.prefs_enc,
+			state = CASE WHEN length(users.login_hmac) = 0 AND length(users.wakatime_enc) = 0 THEN ? ELSE users.state END`,
+		key, StatePrefs, enc, StatePrefs,
 	)
 	return err
 }
@@ -430,15 +377,14 @@ func unlinkGitHubTx(tx *sql.Tx, key []byte, requireGitHubState bool) (bool, erro
 	extraCond := ""
 	var stateArgs []any
 	if requireGitHubState {
-		extraCond = " AND state IN (?, ?)"
-		stateArgs = []any{StatePending, StateVerified}
+		extraCond = " AND state = ?"
+		stateArgs = []any{StateVerified}
 	}
 
 	updateWith := func(nextState, extraWhere string) (bool, error) {
 		args := append([]any{nextState, key}, stateArgs...)
 		res, err := tx.Exec(
-			`UPDATE users SET state = ?, login_hmac = x'', login_enc = x'', device_enc = x'', user_code_enc = x'',
-			 verify_uri = '', poll_interval = 0, next_poll = 0, code_expires = 0, verified_at = 0
+			`UPDATE users SET state = ?, login_hmac = x'', login_enc = x'', verified_at = 0
 			 WHERE tg_hmac = ?`+extraCond+extraWhere,
 			args...,
 		)
@@ -468,7 +414,7 @@ func unlinkGitHubTx(tx *sql.Tx, key []byte, requireGitHubState bool) (bool, erro
 	return n > 0, nil
 }
 
-// UnlinkGitHub снимает GitHub-привязку (или незавершённую заявку).
+// UnlinkGitHub снимает только подтверждённую GitHub-привязку.
 // Если есть WakaTime UUID или prefs, строка остаётся в состоянии StateWakatime/StatePrefs, иначе удаляется.
 func (s *Store) UnlinkGitHub(tgID int64) error {
 	key := s.tgHMAC(tgID)
@@ -499,12 +445,12 @@ func unlinkWakatimeTx(tx *sql.Tx, key []byte) (bool, error) {
 		return false, nil
 	}
 	if _, err := tx.Exec(
-		`UPDATE users SET state = ? WHERE tg_hmac = ? AND state = ? AND length(prefs_enc) > 0`,
-		StatePrefs, key, StateWakatime,
+		`UPDATE users SET state = ? WHERE tg_hmac = ? AND length(login_hmac) = 0 AND length(prefs_enc) > 0`,
+		StatePrefs, key,
 	); err != nil {
 		return false, err
 	}
-	if _, err := tx.Exec(`DELETE FROM users WHERE tg_hmac = ? AND state = ? AND length(prefs_enc) = 0`, key, StateWakatime); err != nil {
+	if _, err := tx.Exec(`DELETE FROM users WHERE tg_hmac = ? AND length(login_hmac) = 0 AND length(prefs_enc) = 0`, key); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -538,50 +484,4 @@ func (s *Store) Delete(tgID int64) error {
 		return ErrNotFound
 	}
 	return nil
-}
-
-// ExpirePending снимает просроченную незавершённую заявку одного пользователя:
-// как и CleanupExpired, строка с WakaTime/prefs откатывается в StateWakatime/StatePrefs,
-// пустая — удаляется. Действует только на state=pending с истёкшим code_expires.
-func (s *Store) ExpirePending(tgID int64, now int64) error {
-	key := s.tgHMAC(tgID)
-	cond := `tg_hmac = ? AND state = ? AND code_expires > 0 AND code_expires < ?`
-	clear := `UPDATE users SET state = ?, login_hmac = x'', login_enc = x'', device_enc = x'', user_code_enc = x'',
-	 verify_uri = '', poll_interval = 0, next_poll = 0, code_expires = 0, verified_at = 0 WHERE ` + cond
-	if _, err := s.db.Exec(clear+` AND length(wakatime_enc) > 0`, StateWakatime, key, StatePending, now); err != nil {
-		return err
-	}
-	if _, err := s.db.Exec(clear+` AND length(wakatime_enc) = 0 AND length(prefs_enc) > 0`, StatePrefs, key, StatePending, now); err != nil {
-		return err
-	}
-	_, err := s.db.Exec(`DELETE FROM users WHERE `+cond+` AND length(wakatime_enc) = 0 AND length(prefs_enc) = 0`, key, StatePending, now)
-	return err
-}
-
-// CleanupExpired снимает просроченные незавершённые заявки.
-// Строки с WakaTime UUID / prefs откатываются в StateWakatime / StatePrefs, остальные удаляются.
-func (s *Store) CleanupExpired(now int64) (int64, error) {
-	cond := `state = ? AND code_expires > 0 AND code_expires < ?`
-	if _, err := s.db.Exec(
-		`UPDATE users SET state = ?, login_hmac = x'', login_enc = x'', device_enc = x'', user_code_enc = x'',
-		 verify_uri = '', poll_interval = 0, next_poll = 0, code_expires = 0, verified_at = 0
-		 WHERE `+cond+` AND length(wakatime_enc) > 0`,
-		StateWakatime, StatePending, now,
-	); err != nil {
-		return 0, err
-	}
-	if _, err := s.db.Exec(
-		`UPDATE users SET state = ?, login_hmac = x'', login_enc = x'', device_enc = x'', user_code_enc = x'',
-		 verify_uri = '', poll_interval = 0, next_poll = 0, code_expires = 0, verified_at = 0
-		 WHERE `+cond+` AND length(wakatime_enc) = 0 AND length(prefs_enc) > 0`,
-		StatePrefs, StatePending, now,
-	); err != nil {
-		return 0, err
-	}
-	res, err := s.db.Exec(`DELETE FROM users WHERE `+cond+` AND length(wakatime_enc) = 0 AND length(prefs_enc) = 0`, StatePending, now)
-	if err != nil {
-		return 0, err
-	}
-	n, _ := res.RowsAffected()
-	return n, nil
 }

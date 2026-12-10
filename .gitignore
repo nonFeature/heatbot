@@ -6,6 +6,7 @@ dist/
 
 # Runtime data
 data/
+stats/
 *.db
 *.db-shm
 *.db-wal
