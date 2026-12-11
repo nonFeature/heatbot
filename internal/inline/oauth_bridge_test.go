@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nonFeature/heatbot/internal/store"
 )
@@ -70,14 +71,51 @@ func TestGitHubLinkStartsCallback(t *testing.T) {
 }
 
 func TestWakaStartUsesCallbackWithoutToken(t *testing.T) {
+	for _, query := range []string{"w", "w nonce-2", "W nonce", " 	 w 	 nonce \n"} {
+		t.Run(query, func(t *testing.T) {
+			bridge := &fakeOAuthBridge{startURL: "https://wakatime.com/oauth/authorize?state=test"}
+			h := newOAuthHandler(t, bridge)
+
+			if got := h.Handle(context.Background(), 1001, query); got != "auth https://wakatime.com/oauth/authorize?state=test" {
+				t.Fatalf("Waka start = %q", got)
+			}
+			if len(bridge.starts) != 1 || bridge.starts[0].provider != "wakatime" {
+				t.Fatalf("bridge starts = %+v, want WakaTime", bridge.starts)
+			}
+		})
+	}
+}
+
+func TestWakaOAuthRepeatedStartUsesMemo(t *testing.T) {
 	bridge := &fakeOAuthBridge{startURL: "https://wakatime.com/oauth/authorize?state=test"}
 	h := newOAuthHandler(t, bridge)
+	now := time.Unix(1700000000, 0)
+	h.Now = func() time.Time { return now }
+	h.limiter.limits.LinkPerMin = 1
 
-	if got := h.Handle(context.Background(), 1001, "wa nonce-2"); got != "auth https://wakatime.com/oauth/authorize?state=test" {
-		t.Fatalf("Waka start = %q", got)
+	for _, query := range []string{"w nonce-1", "W nonce-2", " 	 w 	 nonce-3 \n"} {
+		if got := h.Handle(context.Background(), 1001, query); got != "auth https://wakatime.com/oauth/authorize?state=test" {
+			t.Fatalf("repeated Waka start %q = %q", query, got)
+		}
 	}
-	if len(bridge.starts) != 1 || bridge.starts[0].provider != "wakatime" {
-		t.Fatalf("bridge starts = %+v, want WakaTime", bridge.starts)
+	if len(bridge.starts) != 1 {
+		t.Fatalf("repeated Waka start launched OAuth %d times, want 1", len(bridge.starts))
+	}
+}
+
+func TestLegacyWakaCommandIsUnknownWithoutStartingOAuth(t *testing.T) {
+	for _, query := range []string{"wa", "wa nonce", "WA nonce", " 	 wa 	 nonce \n"} {
+		t.Run(query, func(t *testing.T) {
+			bridge := &fakeOAuthBridge{startURL: "https://wakatime.com/oauth/authorize?state=test"}
+			h := newOAuthHandler(t, bridge)
+
+			if got := h.Handle(context.Background(), 1001, query); got != "" {
+				t.Errorf("legacy Waka command = %q, want silent unknown response", got)
+			}
+			if len(bridge.starts) != 0 {
+				t.Errorf("legacy Waka command launched OAuth: %+v", bridge.starts)
+			}
+		})
 	}
 }
 
@@ -185,7 +223,7 @@ func TestWakaOAuthAlreadyBoundReturnsUUIDWithoutStarting(t *testing.T) {
 }
 
 func TestOAuthStartStoreFailureDoesNotLaunchAuthorization(t *testing.T) {
-	for _, command := range []string{"l", "wa"} {
+	for _, command := range []string{"l", "w"} {
 		t.Run(command, func(t *testing.T) {
 			bridge := &fakeOAuthBridge{startURL: "https://wakatime.com/oauth/authorize?state=test"}
 			h := newOAuthHandler(t, bridge)

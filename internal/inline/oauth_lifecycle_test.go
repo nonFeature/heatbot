@@ -14,7 +14,7 @@ func TestUnlinkAfterNewStartDoesNotReusePreviousUnlinkMemo(t *testing.T) {
 			h := newOAuthHandler(t, bridge)
 			command, unlink := "l", "d"
 			if provider == "wakatime" {
-				command, unlink = "wa", "dw"
+				command, unlink = "w", "dw"
 			}
 			_ = h.Handle(context.Background(), 1001, unlink)
 			if got := h.Handle(context.Background(), 1001, command); !strings.HasPrefix(got, "auth ") {

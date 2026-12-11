@@ -458,7 +458,7 @@ func (h *Handler) Handle(ctx context.Context, from int64, query string) string {
 	case "l":
 		// Логин вернёт OAuth-приложение после подтверждения; хвост — nonce для inline-кеша.
 		return h.Link(ctx, from)
-	case "wa":
+	case "w":
 		return h.LinkWakatimeOAuth(ctx, from)
 	case "dw":
 		return h.unlinkWakatime(ctx, from)
@@ -524,14 +524,14 @@ func (h *Handler) LinkWakatimeOAuth(ctx context.Context, from int64) string {
 	if h.Bridge == nil {
 		return "err disabled"
 	}
-	if response, ok := h.memoGet(from, "wa", ""); ok {
+	if response, ok := h.memoGet(from, "w", ""); ok {
 		return response
 	}
 	if !h.limiter.allowLink(from, h.Now()) {
 		return h.limited(from, "err ratelimit")
 	}
 	response := h.startOAuthBridge(ctx, from, "wakatime")
-	h.memoPut(from, "wa", "", response)
+	h.memoPut(from, "w", "", response)
 	return response
 }
 

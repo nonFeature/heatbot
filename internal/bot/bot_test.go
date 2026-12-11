@@ -212,10 +212,22 @@ func TestGetMeRetryAndAuthFail(t *testing.T) {
 }
 
 func TestCommandTagTracksWakatimeOAuth(t *testing.T) {
-	for _, query := range []string{"wa", "WA nonce", " wa nonce "} {
-		if got := commandTag(query); got != "wa" {
-			t.Fatalf("commandTag(%q) = %q, want wa", query, got)
-		}
+	for _, query := range []string{"w", "W nonce", " w nonce ", " 	 W 	 nonce \n"} {
+		t.Run(query, func(t *testing.T) {
+			if got := commandTag(query); got != "w" {
+				t.Fatalf("commandTag(%q) = %q, want w", query, got)
+			}
+		})
+	}
+}
+
+func TestCommandTagRejectsLegacyWakatimeOAuth(t *testing.T) {
+	for _, query := range []string{"wa", "WA nonce", " wa nonce ", " 	 WA 	 nonce \n"} {
+		t.Run(query, func(t *testing.T) {
+			if got := commandTag(query); got != "unknown" {
+				t.Fatalf("commandTag(%q) = %q, want unknown", query, got)
+			}
+		})
 	}
 }
 
