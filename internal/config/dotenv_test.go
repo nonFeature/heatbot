@@ -105,7 +105,7 @@ func TestLoadIgnoresUnknownKeys(t *testing.T) {
 	if cfg.DBPepper != "" {
 		t.Fatalf("unexpected DB pepper: %q", cfg.DBPepper)
 	}
-	if cfg.LookupPerMin != 7 || cfg.SelfLookupPerMin != 8 || cfg.UniqueLookupPerDay != 9 || cfg.LinkPerMin != 10 {
+	if cfg.LookupPerMin != 7 || cfg.SelfLookupPerMin != 8 || cfg.UniqueLookupPerDay != 9 || cfg.LinkPerMin != 10 || cfg.OAuthBridgePerDay != 240 {
 		t.Fatalf("configured limits: %+v", cfg)
 	}
 }
@@ -116,6 +116,7 @@ func setRateEnv(t *testing.T, lookup, self, unique, link string) {
 	t.Setenv("RATE_SELF_LOOKUP_PER_MIN", self)
 	t.Setenv("RATE_UNIQUE_LOOKUP_PER_DAY", unique)
 	t.Setenv("RATE_LINK_PER_MIN", link)
+	t.Setenv("RATE_OAUTH_BRIDGE_PER_DAY", "240")
 	t.Setenv("RATE_SILENT_BAN_AFTER", "0")
 	t.Setenv("RATE_SILENT_BAN_WINDOW_SECONDS", "0")
 	t.Setenv("RATE_SILENT_BAN_SECONDS", "0")
@@ -128,6 +129,7 @@ func TestLoadRateLimitEnvValues(t *testing.T) {
 	t.Setenv("RATE_SELF_LOOKUP_PER_MIN", "17")
 	t.Setenv("RATE_UNIQUE_LOOKUP_PER_DAY", "321")
 	t.Setenv("RATE_LINK_PER_MIN", "9")
+	t.Setenv("RATE_OAUTH_BRIDGE_PER_DAY", "240")
 	t.Setenv("RATE_SILENT_BAN_AFTER", "0")
 	t.Setenv("RATE_SILENT_BAN_WINDOW_SECONDS", "0")
 	t.Setenv("RATE_SILENT_BAN_SECONDS", "0")
@@ -135,7 +137,7 @@ func TestLoadRateLimitEnvValues(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if cfg.LookupPerMin != 41 || cfg.SelfLookupPerMin != 17 || cfg.UniqueLookupPerDay != 321 || cfg.LinkPerMin != 9 {
+	if cfg.LookupPerMin != 41 || cfg.SelfLookupPerMin != 17 || cfg.UniqueLookupPerDay != 321 || cfg.LinkPerMin != 9 || cfg.OAuthBridgePerDay != 240 {
 		t.Fatalf("configured limits: %+v", cfg)
 	}
 }

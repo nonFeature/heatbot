@@ -49,7 +49,7 @@ func newOAuthHandler(t *testing.T, bridge OAuthBridge) *Handler {
 		t.Fatalf("store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	h := New(st, RateConfig{LinkPerMin: 20, SelfLookupPerMin: 20})
+	h := New(st, RateConfig{LinkPerMin: 20, SelfLookupPerMin: 20, OAuthBridgePerDay: 240})
 	h.Bridge = bridge
 	return h
 }

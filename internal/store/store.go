@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -109,6 +110,76 @@ func (s *Store) OAuthOwnerKey(tgID int64) string {
 	return hex.EncodeToString(s.tgHMAC(tgID))
 }
 
+const oauthBridgeBudgetWindow = 24 * time.Hour
+
+// ReserveOAuthBridgeRequest atomically reserves one OAuth bridge request in the
+// owner's rolling 24-hour budget. The independent HMAC-keyed table survives
+// profile unlink/deletion and stores no raw Telegram identifiers.
+func (s *Store) ReserveOAuthBridgeRequest(tgID int64, limit int, now time.Time) (bool, error) {
+	if limit <= 0 {
+		return false, nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	key := s.tgHMAC(tgID)
+	nowNanos := now.UnixNano()
+	// This write acquires SQLite's write lock before reading the timestamp list,
+	// so separate Store connections cannot both reserve the final slot.
+	if _, err := tx.Exec(`
+		INSERT INTO oauth_bridge_budgets (owner_hmac, latest_request, request_times)
+		VALUES (?, ?, '[]')
+		ON CONFLICT(owner_hmac) DO UPDATE SET owner_hmac = excluded.owner_hmac`, key, nowNanos); err != nil {
+		return false, err
+	}
+
+	var encoded string
+	if err := tx.QueryRow(`SELECT request_times FROM oauth_bridge_budgets WHERE owner_hmac = ?`, key).Scan(&encoded); err != nil {
+		return false, err
+	}
+	var recorded []int64
+	if err := json.Unmarshal([]byte(encoded), &recorded); err != nil {
+		return false, err
+	}
+	cutoff := now.Add(-oauthBridgeBudgetWindow).UnixNano()
+	active := make([]int64, 0, len(recorded)+1)
+	for _, timestamp := range recorded {
+		if timestamp > cutoff {
+			active = append(active, timestamp)
+		}
+	}
+	allowed := len(active) < limit
+	if allowed {
+		active = append(active, nowNanos)
+	}
+	latest := active[0]
+	for _, timestamp := range active[1:] {
+		if timestamp > latest {
+			latest = timestamp
+		}
+	}
+	updated, err := json.Marshal(active)
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`UPDATE oauth_bridge_budgets SET latest_request = ?, request_times = ? WHERE owner_hmac = ?`, latest, string(updated), key); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return allowed, nil
+}
+
+// CleanupOAuthBridgeBudget removes expired per-owner budget rows.
+func (s *Store) CleanupOAuthBridgeBudget(now time.Time) error {
+	_, err := s.db.Exec(`DELETE FROM oauth_bridge_budgets WHERE latest_request <= ?`, now.Add(-oauthBridgeBudgetWindow).UnixNano())
+	return err
+}
+
 func (s *Store) loginHMAC(login string) []byte {
 	norm := strings.ToLower(strings.TrimSpace(login))
 	if norm == "" {
@@ -193,7 +264,12 @@ CREATE TABLE IF NOT EXISTS users (
   prefs_enc     BLOB    NOT NULL DEFAULT x''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS users_login_hmac_unique ON users(login_hmac) WHERE length(login_hmac) > 0;
-CREATE UNIQUE INDEX IF NOT EXISTS users_wakatime_hmac_unique ON users(wakatime_hmac) WHERE length(wakatime_hmac) > 0;`)
+CREATE UNIQUE INDEX IF NOT EXISTS users_wakatime_hmac_unique ON users(wakatime_hmac) WHERE length(wakatime_hmac) > 0;
+CREATE TABLE IF NOT EXISTS oauth_bridge_budgets (
+  owner_hmac     BLOB    PRIMARY KEY,
+  latest_request INTEGER NOT NULL,
+  request_times  TEXT    NOT NULL
+);`)
 	return err
 }
 

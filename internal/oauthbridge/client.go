@@ -27,6 +27,8 @@ var (
 	ErrDisabled = errors.New("oauth bridge is disabled")
 	// ErrBridge reports transport, HTTP, or protocol failures from the bridge.
 	ErrBridge = errors.New("oauth bridge request failed")
+	// ErrRateLimited reports the Worker owner's request budget was exhausted.
+	ErrRateLimited = errors.New("oauth bridge rate limited")
 )
 
 // Client sends authenticated requests to the OAuth bridge.
@@ -86,6 +88,9 @@ func (c *Client) Start(ctx context.Context, ownerKey, provider string) (string, 
 	if err != nil {
 		return "", err
 	}
+	if isRateLimitResponse(response.StatusCode, payload) {
+		return "", ErrRateLimited
+	}
 	if response.StatusCode == http.StatusConflict {
 		var result struct {
 			Status string `json:"status"`
@@ -139,6 +144,9 @@ func (c *Client) Result(ctx context.Context, ownerKey string) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	if isRateLimitResponse(response.StatusCode, payload) {
+		return Result{}, ErrRateLimited
+	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return Result{}, fmt.Errorf("%w: unexpected HTTP status %d", ErrBridge, response.StatusCode)
 	}
@@ -182,6 +190,17 @@ func exactFields(fields map[string]json.RawMessage, names ...string) bool {
 		}
 	}
 	return true
+}
+
+func isRateLimitResponse(status int, payload []byte) bool {
+	if status != http.StatusTooManyRequests {
+		return false
+	}
+	var result struct {
+		Status string `json:"status"`
+		Error  string `json:"error"`
+	}
+	return json.Unmarshal(payload, &result) == nil && result.Status == "error" && result.Error == "ratelimit"
 }
 
 // ValidAuthorizationURL accepts only a provider's exact HTTPS authorization endpoint.
@@ -278,6 +297,9 @@ func (c *Client) postStatus(ctx context.Context, path string, body []byte, statu
 	payload, err := readResponse(response)
 	if err != nil {
 		return err
+	}
+	if isRateLimitResponse(response.StatusCode, payload) {
+		return ErrRateLimited
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return fmt.Errorf("%w: unexpected HTTP status %d", ErrBridge, response.StatusCode)

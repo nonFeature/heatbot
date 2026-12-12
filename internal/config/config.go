@@ -23,6 +23,7 @@ type Config struct {
 	SelfLookupPerMin   int // RATE_SELF_LOOKUP_PER_MIN
 	UniqueLookupPerDay int // RATE_UNIQUE_LOOKUP_PER_DAY
 	LinkPerMin         int // RATE_LINK_PER_MIN
+	OAuthBridgePerDay  int // RATE_OAUTH_BRIDGE_PER_DAY; required positive integer
 	SilentBanAfter     int // RATE_SILENT_BAN_AFTER; 0 disables
 	SilentBanWindowSec int // RATE_SILENT_BAN_WINDOW_SECONDS
 	SilentBanSec       int // RATE_SILENT_BAN_SECONDS
@@ -83,6 +84,12 @@ func Load() (*Config, error) {
 	if cfg.LinkPerMin, err = requiredEnvInt("RATE_LINK_PER_MIN"); err != nil {
 		return nil, err
 	}
+	raw := strings.TrimSpace(os.Getenv("RATE_OAUTH_BRIDGE_PER_DAY"))
+	value, parseErr := strconv.Atoi(raw)
+	if parseErr != nil || value <= 0 {
+		return nil, fmt.Errorf("RATE_OAUTH_BRIDGE_PER_DAY is required and must be a positive integer, got %q", raw)
+	}
+	cfg.OAuthBridgePerDay = value
 	if cfg.SilentBanAfter, err = optionalEnvInt("RATE_SILENT_BAN_AFTER"); err != nil {
 		return nil, err
 	}

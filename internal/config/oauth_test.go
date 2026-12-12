@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,6 +16,7 @@ func prepareOAuthConfigEnv(t *testing.T) {
 	t.Setenv("RATE_SELF_LOOKUP_PER_MIN", "0")
 	t.Setenv("RATE_UNIQUE_LOOKUP_PER_DAY", "0")
 	t.Setenv("RATE_LINK_PER_MIN", "0")
+	t.Setenv("RATE_OAUTH_BRIDGE_PER_DAY", "240")
 	t.Setenv("OAUTH_BRIDGE_URL", "")
 	t.Setenv("OAUTH_BRIDGE_SECRET", "")
 }
@@ -40,6 +42,50 @@ func TestLoadRejectsOAuthBridgeNonOriginURLs(t *testing.T) {
 			t.Setenv("OAUTH_BRIDGE_SECRET", "bot-worker-secret")
 			if _, err := Load(); err == nil {
 				t.Fatalf("Load accepted unsafe bridge URL %q", raw)
+			}
+		})
+	}
+}
+
+func TestLoadOAuthBridgeDailyBudget(t *testing.T) {
+	t.Run("requires a configured budget", func(t *testing.T) {
+		prepareOAuthConfigEnv(t)
+		if err := os.Unsetenv("RATE_OAUTH_BRIDGE_PER_DAY"); err != nil {
+			t.Fatalf("unset bridge budget: %v", err)
+		}
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "RATE_OAUTH_BRIDGE_PER_DAY") {
+			t.Fatalf("Load error = %v, want missing OAuth bridge budget error", err)
+		}
+	})
+
+	for _, raw := range []string{"", "  "} {
+		t.Run("rejects blank "+raw, func(t *testing.T) {
+			prepareOAuthConfigEnv(t)
+			t.Setenv("RATE_OAUTH_BRIDGE_PER_DAY", raw)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), "RATE_OAUTH_BRIDGE_PER_DAY") {
+				t.Fatalf("Load error = %v, want blank OAuth bridge budget error", err)
+			}
+		})
+	}
+
+	t.Run("configured positive value", func(t *testing.T) {
+		prepareOAuthConfigEnv(t)
+		t.Setenv("RATE_OAUTH_BRIDGE_PER_DAY", "19")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.OAuthBridgePerDay != 19 {
+			t.Fatalf("OAuthBridgePerDay = %d, want 19", cfg.OAuthBridgePerDay)
+		}
+	})
+
+	for _, raw := range []string{"0", "-1", "not-an-int"} {
+		t.Run("rejects "+raw, func(t *testing.T) {
+			prepareOAuthConfigEnv(t)
+			t.Setenv("RATE_OAUTH_BRIDGE_PER_DAY", raw)
+			if _, err := Load(); err == nil {
+				t.Fatalf("Load accepted RATE_OAUTH_BRIDGE_PER_DAY=%q", raw)
 			}
 		})
 	}

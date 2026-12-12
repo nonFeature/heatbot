@@ -22,7 +22,7 @@ func newHandler(t *testing.T) (*Handler, *handlerClock) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	clock := &handlerClock{now: time.Now()}
-	h := New(st, RateConfig{LookupPerMin: 50, SelfLookupPerMin: 40, UniqueLookupPerDay: 300, LinkPerMin: 40})
+	h := New(st, RateConfig{LookupPerMin: 50, SelfLookupPerMin: 40, UniqueLookupPerDay: 300, LinkPerMin: 40, OAuthBridgePerDay: 240})
 	h.Now = func() time.Time { return clock.now }
 	return h, clock
 }
@@ -193,6 +193,7 @@ func TestConfiguredLinkLimitAppliesToPrefs(t *testing.T) {
 		SelfLookupPerMin:   3,
 		UniqueLookupPerDay: 5,
 		LinkPerMin:         1,
+		OAuthBridgePerDay:  240,
 	}
 	if got := h.Handle(context.Background(), 1001, "p hide=1"); got != "prefs hide=1" {
 		t.Fatalf("first prefs: %q", got)
@@ -464,7 +465,7 @@ func TestAbuseViolationKeepsBanAfterWindowExpires(t *testing.T) {
 
 func TestHandlerCleanupCachesDropsStaleEntries(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	h := New(nil, RateConfig{SilentBanAfter: 2, SilentBanWindowSec: 60, SilentBanSec: 300})
+	h := New(nil, RateConfig{OAuthBridgePerDay: 240, SilentBanAfter: 2, SilentBanWindowSec: 60, SilentBanSec: 300})
 	oldKey := mutationMemoKey{from: 1, op: "l"}
 	liveKey := mutationMemoKey{from: 2, op: "l"}
 	h.memo.put(oldKey, "auth old", now.Add(-mutationMemoTTL))
@@ -578,7 +579,7 @@ func TestMemoRefreshAtCapacityDoesNotEvictAnotherEntry(t *testing.T) {
 
 func TestCleanupCachesConcurrentWithRequests(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	h := New(nil, RateConfig{SelfLookupPerMin: 100, SilentBanAfter: 2, SilentBanWindowSec: 60, SilentBanSec: 300})
+	h := New(nil, RateConfig{SelfLookupPerMin: 100, OAuthBridgePerDay: 240, SilentBanAfter: 2, SilentBanWindowSec: 60, SilentBanSec: 300})
 	var workers sync.WaitGroup
 	for worker := 0; worker < 8; worker++ {
 		workers.Add(1)

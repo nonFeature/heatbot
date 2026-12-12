@@ -31,6 +31,7 @@ type RateConfig struct {
 	SelfLookupPerMin   int
 	UniqueLookupPerDay int
 	LinkPerMin         int
+	OAuthBridgePerDay  int
 	SilentBanAfter     int
 	SilentBanWindowSec int
 	SilentBanSec       int
@@ -49,8 +50,10 @@ type OAuthBridge interface {
 type OAuthResult = oauthbridge.Result
 
 var (
-	ErrOAuthBridgeBusy     = oauthbridge.ErrBusy
-	ErrOAuthBridgeDisabled = oauthbridge.ErrDisabled
+	ErrOAuthBridgeBusy        = oauthbridge.ErrBusy
+	ErrOAuthBridgeDisabled    = oauthbridge.ErrDisabled
+	ErrOAuthBridgeRateLimited = oauthbridge.ErrRateLimited
+	errOAuthBridgeDB          = errors.New("oauth bridge budget database failure")
 )
 
 var wakaUUIDRe = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -432,6 +435,11 @@ func (h *Handler) CleanupCaches(now time.Time) {
 	if h == nil {
 		return
 	}
+	if h.Store != nil {
+		if err := h.Store.CleanupOAuthBridgeBudget(now); err != nil && h.Log != nil {
+			h.Log.Warn("oauth bridge budget cleanup failed", "err", err)
+		}
+	}
 	h.memo.cleanup(now)
 	h.public.cleanup(now)
 	h.limiter.cleanup(now)
@@ -442,6 +450,57 @@ func (h *Handler) limited(from int64, response string) string {
 		return SilentTimeout
 	}
 	return response
+}
+
+// reserveOAuthBridge must succeed before each outbound call, including ack and
+// cancellation of owners without a local profile. A reservation is never refunded.
+func (h *Handler) reserveOAuthBridge(from int64) error {
+	if h.limiter.limits.OAuthBridgePerDay <= 0 {
+		return oauthbridge.ErrRateLimited
+	}
+	allowed, err := h.Store.ReserveOAuthBridgeRequest(from, h.limiter.limits.OAuthBridgePerDay, h.now())
+	if err != nil {
+		if h.Log != nil {
+			h.Log.Error("oauth bridge budget reservation failed", "err", err)
+		}
+		return errOAuthBridgeDB
+	}
+	if !allowed {
+		return oauthbridge.ErrRateLimited
+	}
+	return nil
+}
+
+// oauthBudgetResponse applies the same abuse behavior to local and Worker limits.
+func (h *Handler) oauthBudgetResponse(from int64, err error) string {
+	switch {
+	case errors.Is(err, errOAuthBridgeDB):
+		return "err db"
+	case errors.Is(err, oauthbridge.ErrRateLimited):
+		return h.limited(from, "err ratelimit")
+	default:
+		return ""
+	}
+}
+
+func (h *Handler) acknowledgeOAuthBridge(ctx context.Context, from int64, flowID string) error {
+	if err := h.reserveOAuthBridge(from); err != nil {
+		return err
+	}
+	return h.Bridge.Acknowledge(ctx, h.Store.OAuthOwnerKey(from), flowID)
+}
+
+func (h *Handler) cancelOAuthBridge(ctx context.Context, from int64, provider string) string {
+	if err := h.reserveOAuthBridge(from); err != nil {
+		return h.oauthBudgetResponse(from, err)
+	}
+	if err := h.Bridge.Cancel(ctx, h.Store.OAuthOwnerKey(from), provider); err != nil {
+		if response := h.oauthBudgetResponse(from, err); response != "" {
+			return response
+		}
+		return "err bridge"
+	}
+	return ""
 }
 
 // Handle — точка входа: query из inline-запроса, from — автор запроса.
@@ -536,8 +595,14 @@ func (h *Handler) LinkWakatimeOAuth(ctx context.Context, from int64) string {
 }
 
 func (h *Handler) startOAuthBridge(ctx context.Context, from int64, provider string) string {
+	if err := h.reserveOAuthBridge(from); err != nil {
+		return h.oauthBudgetResponse(from, err)
+	}
 	authorizationURL, err := h.Bridge.Start(ctx, h.Store.OAuthOwnerKey(from), provider)
 	if err != nil {
+		if response := h.oauthBudgetResponse(from, err); response != "" {
+			return response
+		}
 		switch {
 		case errors.Is(err, ErrOAuthBridgeBusy):
 			return "err busy"
@@ -629,9 +694,15 @@ func (h *Handler) LookupAll(ctx context.Context, from int64, raw string) string 
 }
 
 func (h *Handler) advanceOAuthBridge(ctx context.Context, from int64) (answer string, completed, handled bool) {
+	if err := h.reserveOAuthBridge(from); err != nil {
+		return h.oauthBudgetResponse(from, err), false, true
+	}
 	ownerKey := h.Store.OAuthOwnerKey(from)
 	result, err := h.Bridge.Result(ctx, ownerKey)
 	if err != nil {
+		if response := h.oauthBudgetResponse(from, err); response != "" {
+			return response, false, true
+		}
 		if h.Log != nil {
 			h.Log.Warn("oauth bridge result failed", "err", err)
 		}
@@ -644,7 +715,9 @@ func (h *Handler) advanceOAuthBridge(ctx context.Context, from int64) (answer st
 		return "pending", false, true
 	case "error":
 		h.memo.clear(from)
-		_ = h.Bridge.Acknowledge(ctx, ownerKey, result.FlowID)
+		if response := h.oauthBudgetResponse(from, h.acknowledgeOAuthBridge(ctx, from, result.FlowID)); response != "" {
+			return response, false, true
+		}
 		switch result.Error {
 		case "expired":
 			return "err expired", false, true
@@ -664,7 +737,9 @@ func (h *Handler) advanceOAuthBridge(ctx context.Context, from int64) (answer st
 		case "github":
 			login := result.Identity
 			if !loginRe.MatchString(login) {
-				_ = h.Bridge.Acknowledge(ctx, ownerKey, result.FlowID)
+				if response := h.oauthBudgetResponse(from, h.acknowledgeOAuthBridge(ctx, from, result.FlowID)); response != "" {
+					return response, false, true
+				}
 				return "err github", false, true
 			}
 			if err := h.Store.ActivateOAuth(from, login); err != nil {
@@ -673,20 +748,31 @@ func (h *Handler) advanceOAuthBridge(ctx context.Context, from int64) (answer st
 		case "wakatime":
 			id := result.Identity
 			if !wakaUUIDRe.MatchString(id) {
-				_ = h.Bridge.Acknowledge(ctx, ownerKey, result.FlowID)
+				if response := h.oauthBudgetResponse(from, h.acknowledgeOAuthBridge(ctx, from, result.FlowID)); response != "" {
+					return response, false, true
+				}
 				return "err wakatime", false, true
 			}
 			if err := h.Store.SetWakatime(from, id); err != nil {
 				return "err db", false, true
 			}
 		default:
-			_ = h.Bridge.Acknowledge(ctx, ownerKey, result.FlowID)
+			if response := h.oauthBudgetResponse(from, h.acknowledgeOAuthBridge(ctx, from, result.FlowID)); response != "" {
+				return response, false, true
+			}
 			return "err oauth", false, true
 		}
 		h.memo.clear(from)
 		h.public.clear(from)
-		if err := h.Bridge.Acknowledge(ctx, ownerKey, result.FlowID); err != nil && h.Log != nil {
-			h.Log.Warn("oauth bridge acknowledgement failed", "err", err)
+		if err := h.acknowledgeOAuthBridge(ctx, from, result.FlowID); err != nil {
+			// The identity is already persisted. Do not discard it or acknowledge
+			// without a reservation; retrying the matching completion is safe.
+			if response := h.oauthBudgetResponse(from, err); response != "" {
+				return response, false, true
+			}
+			if h.Log != nil {
+				h.Log.Warn("oauth bridge acknowledgement failed", "err", err)
+			}
 		}
 		return "", true, true
 	default:
@@ -728,8 +814,8 @@ func (h *Handler) unlink(ctx context.Context, from int64) string {
 	current, err := h.Store.Get(from)
 	if errors.Is(err, store.ErrNotFound) || (err == nil && current.Login == "") {
 		if h.Bridge != nil {
-			if err := h.Bridge.Cancel(ctx, h.Store.OAuthOwnerKey(from), "github"); err != nil {
-				return "err bridge"
+			if response := h.cancelOAuthBridge(ctx, from, "github"); response != "" {
+				return response
 			}
 			h.memo.clear(from)
 		}
@@ -744,8 +830,8 @@ func (h *Handler) unlink(ctx context.Context, from int64) string {
 		return h.limited(from, "err ratelimit")
 	}
 	if h.Bridge != nil {
-		if err := h.Bridge.Cancel(ctx, h.Store.OAuthOwnerKey(from), "github"); err != nil {
-			return "err bridge"
+		if response := h.cancelOAuthBridge(ctx, from, "github"); response != "" {
+			return response
 		}
 	}
 	if err := h.Store.UnlinkGitHub(from); err != nil {
@@ -777,8 +863,8 @@ func (h *Handler) unlinkWakatime(ctx context.Context, from int64) string {
 	current, err := h.Store.Get(from)
 	if errors.Is(err, store.ErrNotFound) || (err == nil && current.WakatimeID == "") {
 		if h.Bridge != nil {
-			if err := h.Bridge.Cancel(ctx, h.Store.OAuthOwnerKey(from), "wakatime"); err != nil {
-				return "err bridge"
+			if response := h.cancelOAuthBridge(ctx, from, "wakatime"); response != "" {
+				return response
 			}
 			h.memo.clear(from)
 		}
@@ -793,8 +879,8 @@ func (h *Handler) unlinkWakatime(ctx context.Context, from int64) string {
 		return h.limited(from, "err ratelimit")
 	}
 	if h.Bridge != nil {
-		if err := h.Bridge.Cancel(ctx, h.Store.OAuthOwnerKey(from), "wakatime"); err != nil {
-			return "err bridge"
+		if response := h.cancelOAuthBridge(ctx, from, "wakatime"); response != "" {
+			return response
 		}
 	}
 	if err := h.Store.UnlinkWakatime(from); err != nil {

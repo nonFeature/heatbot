@@ -50,6 +50,7 @@ func main() {
 		SelfLookupPerMin:   cfg.SelfLookupPerMin,
 		UniqueLookupPerDay: cfg.UniqueLookupPerDay,
 		LinkPerMin:         cfg.LinkPerMin,
+		OAuthBridgePerDay:  cfg.OAuthBridgePerDay,
 		SilentBanAfter:     cfg.SilentBanAfter,
 		SilentBanWindowSec: cfg.SilentBanWindowSec,
 		SilentBanSec:       cfg.SilentBanSec,
