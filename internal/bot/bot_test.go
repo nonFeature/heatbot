@@ -211,6 +211,14 @@ func TestGetMeRetryAndAuthFail(t *testing.T) {
 	})
 }
 
+func TestCommandTagTracksOAuthCancellation(t *testing.T) {
+	for query, want := range map[string]string{"c nonce": "c", " CW nonce ": "cw"} {
+		if got := commandTag(query); got != want {
+			t.Fatalf("commandTag(%q) = %q, want %q", query, got, want)
+		}
+	}
+}
+
 func TestCommandTagTracksWakatimeOAuth(t *testing.T) {
 	for _, query := range []string{"w", "W nonce", " w nonce ", " 	 W 	 nonce \n"} {
 		t.Run(query, func(t *testing.T) {

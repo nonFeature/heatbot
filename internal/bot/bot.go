@@ -254,19 +254,9 @@ func commandTag(query string) string {
 	if len(fields) == 0 {
 		return "empty"
 	}
-	switch strings.ToLower(fields[0]) {
-	case "l":
-		return "l"
-	case "w":
-		return "w"
-	case "dw":
-		return "dw"
-	case "u":
-		return "u"
-	case "d":
-		return "d"
-	case "p":
-		return "p"
+	switch cmd := strings.ToLower(fields[0]); cmd {
+	case "l", "w", "c", "cw", "dw", "u", "d", "p":
+		return cmd
 	default:
 		return "unknown"
 	}

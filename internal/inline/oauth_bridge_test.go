@@ -204,7 +204,7 @@ func TestBridgeStartRejectsUnsafeAuthorizationURLs(t *testing.T) {
 	}
 }
 
-func TestWakaOAuthAlreadyBoundReturnsUUIDWithoutStarting(t *testing.T) {
+func TestWakaOAuthAlreadyBoundReturnsAlreadyWithoutStarting(t *testing.T) {
 	bridge := &fakeOAuthBridge{startURL: "https://wakatime.com/oauth/authorize?state=test"}
 	h := newOAuthHandler(t, bridge)
 	if err := h.Store.SetWakatime(1001, testWakaID); err != nil {
@@ -214,8 +214,8 @@ func TestWakaOAuthAlreadyBoundReturnsUUIDWithoutStarting(t *testing.T) {
 	if !h.limiter.allowLink(1001, h.now()) {
 		t.Fatal("could not pre-exhaust mutation limit")
 	}
-	if got := h.LinkWakatimeOAuth(context.Background(), 1001); got != "wakatime "+testWakaID {
-		t.Fatalf("already bound WakaTime = %q, want stored UUID", got)
+	if got := h.Handle(context.Background(), 1001, "w nonce"); got != "err already" {
+		t.Fatalf("already bound WakaTime = %q, want err already", got)
 	}
 	if len(bridge.starts) != 0 {
 		t.Fatalf("already bound WakaTime started OAuth: %+v", bridge.starts)

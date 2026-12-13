@@ -38,7 +38,7 @@ func newHTTPBudgetHandler(t *testing.T, resultJSON string) (*Handler, *[]string)
 }
 
 func TestOAuthBridgeDailyBudgetBlocksEveryOutboundOperation(t *testing.T) {
-	for _, query := range []string{"l", "w", "u", "d", "dw"} {
+	for _, query := range []string{"l", "w", "u", "d", "dw", "c", "cw"} {
 		for _, bound := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/bound=%v", query, bound), func(t *testing.T) {
 				h, requests := newHTTPBudgetHandler(t, `{"status":"idle"}`)
@@ -118,7 +118,7 @@ func TestOAuthBridgeZeroRateConfigFailsClosed(t *testing.T) {
 }
 
 func TestOAuthBridgeReservationDBFailureFailsClosed(t *testing.T) {
-	for _, query := range []string{"l", "w", "u", "d", "dw"} {
+	for _, query := range []string{"l", "w", "u", "d", "dw", "c", "cw"} {
 		t.Run(query, func(t *testing.T) {
 			h, requests := newHTTPBudgetHandler(t, `{"status":"idle"}`)
 			if err := h.Store.Close(); err != nil {
@@ -135,7 +135,7 @@ func TestOAuthBridgeReservationDBFailureFailsClosed(t *testing.T) {
 }
 
 func TestOAuthBridgeWorkerRateLimitInlineMapping(t *testing.T) {
-	for _, query := range []string{"l", "w", "u", "d", "dw"} {
+	for _, query := range []string{"l", "w", "u", "d", "dw", "c", "cw"} {
 		t.Run(query, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusTooManyRequests)

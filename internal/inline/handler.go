@@ -519,6 +519,10 @@ func (h *Handler) Handle(ctx context.Context, from int64, query string) string {
 		return h.Link(ctx, from)
 	case "w":
 		return h.LinkWakatimeOAuth(ctx, from)
+	case "c":
+		return h.cancelLink(ctx, from, "github")
+	case "cw":
+		return h.cancelLink(ctx, from, "wakatime")
 	case "dw":
 		return h.unlinkWakatime(ctx, from)
 	case "u":
@@ -578,7 +582,7 @@ func (h *Handler) LinkWakatimeOAuth(ctx context.Context, from int64) string {
 		return "err db"
 	}
 	if err == nil && current.WakatimeID != "" {
-		return "wakatime " + current.WakatimeID
+		return "err already"
 	}
 	if h.Bridge == nil {
 		return "err disabled"
@@ -797,6 +801,36 @@ func formatInfo(login, waka, prefs string) string {
 		return "none"
 	}
 	return "info " + strings.Join(parts, " ")
+}
+
+// «c» и «cw» отменяют только OAuth. Если «u» уже сохранил привязку,
+// возвращаем её клиенту, даже если ответ на «u» ещё в пути.
+func (h *Handler) cancelLink(ctx context.Context, from int64, provider string) string {
+	lock := h.ownerLock(from)
+	lock.Lock()
+	defer lock.Unlock()
+	if h.Bridge == nil {
+		return "err disabled"
+	}
+	if response, ok := h.memoGet(from, "cancel", provider); ok {
+		return response
+	}
+	user, err := h.Store.Get(from)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return "err db"
+	}
+	if provider == "github" && user.Verified() && user.Login != "" {
+		return formatInfo(user.Login, "", "")
+	}
+	if provider == "wakatime" && user.WakatimeID != "" {
+		return formatInfo("", user.WakatimeID, "")
+	}
+	if response := h.cancelOAuthBridge(ctx, from, provider); response != "" {
+		return response
+	}
+	h.memo.clear(from)
+	h.memoPut(from, "cancel", provider, "cancelled")
+	return "cancelled"
 }
 
 // Unlink — «d»: снимает GitHub, WakaTime не трогает.
