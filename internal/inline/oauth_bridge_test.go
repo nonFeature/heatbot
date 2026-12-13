@@ -54,6 +54,14 @@ func newOAuthHandler(t *testing.T, bridge OAuthBridge) *Handler {
 	return h
 }
 
+// Seed a flow when the fake Worker already has a pending or terminal result.
+func markTestFlow(t *testing.T, h *Handler, provider string) {
+	t.Helper()
+	if err := h.Store.MarkOAuthActive(1001, provider, h.now()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestGitHubLinkStartsCallback(t *testing.T) {
 	bridge := &fakeOAuthBridge{startURL: "https://github.com/login/oauth/authorize?state=test"}
 	h := newOAuthHandler(t, bridge)
@@ -122,6 +130,7 @@ func TestLegacyWakaCommandIsUnknownWithoutStartingOAuth(t *testing.T) {
 func TestSelfLookupReportsBridgePending(t *testing.T) {
 	bridge := &fakeOAuthBridge{result: OAuthResult{Status: "pending"}}
 	h := newOAuthHandler(t, bridge)
+	markTestFlow(t, h, "github")
 	if got := h.Handle(context.Background(), 1001, "u - nonce"); got != "pending" {
 		t.Fatalf("pending lookup = %q", got)
 	}
@@ -133,6 +142,7 @@ func TestSelfLookupReportsBridgePending(t *testing.T) {
 func TestBridgeGitHubResultCreatesBindingAndAcknowledges(t *testing.T) {
 	bridge := &fakeOAuthBridge{result: OAuthResult{Status: "complete", Provider: "github", Identity: "octocat", FlowID: bridgeFlowID}}
 	h := newOAuthHandler(t, bridge)
+	markTestFlow(t, h, "github")
 
 	got := h.Handle(context.Background(), 1001, "u - nonce")
 	if got != "info gh=octocat" {
@@ -152,6 +162,7 @@ func TestBridgeWakaResultPreservesGitHubBinding(t *testing.T) {
 		Status: "complete", Provider: "wakatime", Identity: "01234567-89ab-cdef-0123-456789abcdef", FlowID: bridgeFlowID,
 	}}
 	h := newOAuthHandler(t, bridge)
+	markTestFlow(t, h, "wakatime")
 	if err := h.Store.ActivateOAuth(1001, "octocat"); err != nil {
 		t.Fatalf("activate GitHub: %v", err)
 	}
@@ -169,6 +180,7 @@ func TestBridgeWakaResultPreservesGitHubBinding(t *testing.T) {
 func TestBridgeExpiredResultIsAcknowledged(t *testing.T) {
 	bridge := &fakeOAuthBridge{result: OAuthResult{Status: "error", Provider: "github", FlowID: bridgeFlowID, Error: "expired"}}
 	h := newOAuthHandler(t, bridge)
+	markTestFlow(t, h, "github")
 	if got := h.Handle(context.Background(), 1001, "u - nonce"); got != "err expired" {
 		t.Fatalf("expired lookup = %q", got)
 	}
@@ -250,6 +262,7 @@ func TestBridgeCompletionRejectsWhitespaceIdentityInsteadOfRepairing(t *testing.
 		t.Run(test.provider+"/"+test.identity, func(t *testing.T) {
 			bridge := &fakeOAuthBridge{result: OAuthResult{Status: "complete", Provider: test.provider, Identity: test.identity, FlowID: bridgeFlowID}}
 			h := newOAuthHandler(t, bridge)
+			markTestFlow(t, h, test.provider)
 			if got := h.LookupAll(context.Background(), 1001, "1001"); got != "err "+test.provider {
 				t.Fatalf("malformed identity was repaired and applied: %q", got)
 			}

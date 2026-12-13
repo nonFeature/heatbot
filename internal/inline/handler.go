@@ -53,6 +53,7 @@ var (
 	ErrOAuthBridgeBusy        = oauthbridge.ErrBusy
 	ErrOAuthBridgeDisabled    = oauthbridge.ErrDisabled
 	ErrOAuthBridgeRateLimited = oauthbridge.ErrRateLimited
+	errOAuthBudgetExhausted   = errors.New("local OAuth bridge budget exhausted")
 	errOAuthBridgeDB          = errors.New("oauth bridge budget database failure")
 )
 
@@ -187,7 +188,7 @@ func (rl *rateLimiter) entryLocked(from int64, now time.Time) *userRate {
 	return u
 }
 
-func (rl *rateLimiter) allowLookup(from, target int64, now time.Time) bool {
+func (rl *rateLimiter) allowLookup(ctx context.Context, from, target int64, now time.Time) bool {
 	if rl.limits.LookupPerMin == 0 && rl.limits.UniqueLookupPerDay == 0 {
 		return true
 	}
@@ -195,11 +196,13 @@ func (rl *rateLimiter) allowLookup(from, target int64, now time.Time) bool {
 	defer rl.mu.Unlock()
 	u := rl.entryLocked(from, now)
 	if rl.limits.LookupPerMin > 0 && u.minLookups >= rl.limits.LookupPerMin {
+		traceLimit(ctx, "lookup_minute")
 		return false
 	}
 	if rl.limits.UniqueLookupPerDay > 0 {
 		if _, seen := u.dayTargets[target]; !seen {
 			if len(u.dayTargets) >= rl.limits.UniqueLookupPerDay {
+				traceLimit(ctx, "unique_day")
 				return false
 			}
 			u.dayTargets[target] = struct{}{}
@@ -247,6 +250,7 @@ type mutationMemoKey struct {
 
 type mutationMemoEntry struct {
 	response string
+	limit    string
 	expires  time.Time
 }
 
@@ -257,7 +261,7 @@ type mutationMemo struct {
 
 const mutationMemoTTL = 5 * time.Second
 
-func (m *mutationMemo) get(key mutationMemoKey, now time.Time) (string, bool) {
+func (m *mutationMemo) get(ctx context.Context, key mutationMemoKey, now time.Time) (string, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	entry, ok := m.items[key]
@@ -268,10 +272,11 @@ func (m *mutationMemo) get(key mutationMemoKey, now time.Time) (string, bool) {
 		delete(m.items, key)
 		return "", false
 	}
+	traceLimit(ctx, entry.limit)
 	return entry.response, true
 }
 
-func (m *mutationMemo) put(key mutationMemoKey, response string, now time.Time) {
+func (m *mutationMemo) put(ctx context.Context, key mutationMemoKey, response string, now time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.items == nil {
@@ -280,7 +285,11 @@ func (m *mutationMemo) put(key mutationMemoKey, response string, now time.Time) 
 	if _, exists := m.items[key]; !exists && len(m.items) >= maxMemoEntries {
 		m.makeRoomLocked(now)
 	}
-	m.items[key] = mutationMemoEntry{response: response, expires: now.Add(mutationMemoTTL)}
+	entry := mutationMemoEntry{response: response, expires: now.Add(mutationMemoTTL)}
+	if t := requestTrace(ctx); t != nil {
+		entry.limit = t.Limit
+	}
+	m.items[key] = entry
 }
 
 func (m *mutationMemo) makeRoomLocked(now time.Time) {
@@ -332,6 +341,7 @@ type Handler struct {
 	memo    mutationMemo
 	public  publicMemo
 	owners  [ownerLockStripes]sync.Mutex
+	lookups sync.Map // Telegram owner -> *selfLookup, only while in flight
 }
 
 type publicMemoEntry struct {
@@ -418,12 +428,12 @@ func (h *Handler) ownerLock(from int64) *sync.Mutex {
 	return &h.owners[uint64(from)%uint64(len(h.owners))]
 }
 
-func (h *Handler) memoGet(from int64, op, arg string) (string, bool) {
-	return h.memo.get(mutationMemoKey{from: from, op: op, arg: arg}, h.now())
+func (h *Handler) memoGet(ctx context.Context, from int64, op, arg string) (string, bool) {
+	return h.memo.get(ctx, mutationMemoKey{from: from, op: op, arg: arg}, h.now())
 }
 
-func (h *Handler) memoPut(from int64, op, arg, response string) {
-	h.memo.put(mutationMemoKey{from: from, op: op, arg: arg}, response, h.now())
+func (h *Handler) memoPut(ctx context.Context, from int64, op, arg, response string) {
+	h.memo.put(ctx, mutationMemoKey{from: from, op: op, arg: arg}, response, h.now())
 }
 
 func New(st *store.Store, limits RateConfig) *Handler {
@@ -436,6 +446,9 @@ func (h *Handler) CleanupCaches(now time.Time) {
 		return
 	}
 	if h.Store != nil {
+		if err := h.Store.CleanupOAuthActivity(now); err != nil && h.Log != nil {
+			h.Log.Warn("oauth activity cleanup failed", "err", err)
+		}
 		if err := h.Store.CleanupOAuthBridgeBudget(now); err != nil && h.Log != nil {
 			h.Log.Warn("oauth bridge budget cleanup failed", "err", err)
 		}
@@ -456,7 +469,7 @@ func (h *Handler) limited(from int64, response string) string {
 // cancellation of owners without a local profile. A reservation is never refunded.
 func (h *Handler) reserveOAuthBridge(from int64) error {
 	if h.limiter.limits.OAuthBridgePerDay <= 0 {
-		return oauthbridge.ErrRateLimited
+		return errOAuthBudgetExhausted
 	}
 	allowed, err := h.Store.ReserveOAuthBridgeRequest(from, h.limiter.limits.OAuthBridgePerDay, h.now())
 	if err != nil {
@@ -466,17 +479,21 @@ func (h *Handler) reserveOAuthBridge(from int64) error {
 		return errOAuthBridgeDB
 	}
 	if !allowed {
-		return oauthbridge.ErrRateLimited
+		return errOAuthBudgetExhausted
 	}
 	return nil
 }
 
 // oauthBudgetResponse applies the same abuse behavior to local and Worker limits.
-func (h *Handler) oauthBudgetResponse(from int64, err error) string {
+func (h *Handler) oauthBudgetResponse(ctx context.Context, from int64, err error) string {
 	switch {
 	case errors.Is(err, errOAuthBridgeDB):
 		return "err db"
+	case errors.Is(err, errOAuthBudgetExhausted):
+		traceLimit(ctx, "bridge_day")
+		return h.limited(from, "err ratelimit")
 	case errors.Is(err, oauthbridge.ErrRateLimited):
+		traceLimit(ctx, "worker")
 		return h.limited(from, "err ratelimit")
 	default:
 		return ""
@@ -487,28 +504,50 @@ func (h *Handler) acknowledgeOAuthBridge(ctx context.Context, from int64, flowID
 	if err := h.reserveOAuthBridge(from); err != nil {
 		return err
 	}
-	return h.Bridge.Acknowledge(ctx, h.Store.OAuthOwnerKey(from), flowID)
+	traceBridge(ctx, "ack")
+	if err := h.Bridge.Acknowledge(ctx, h.Store.OAuthOwnerKey(from), flowID); err != nil {
+		return err
+	}
+	if err := h.Store.ClearOAuthActivity(from, ""); err != nil {
+		return errOAuthBridgeDB
+	}
+	return nil
 }
 
 func (h *Handler) cancelOAuthBridge(ctx context.Context, from int64, provider string) string {
-	if err := h.reserveOAuthBridge(from); err != nil {
-		return h.oauthBudgetResponse(from, err)
+	active, err := h.Store.OAuthActive(from, provider, h.now())
+	if err != nil {
+		return "err db"
 	}
+	if !active {
+		return ""
+	}
+	if err := h.reserveOAuthBridge(from); err != nil {
+		return h.oauthBudgetResponse(ctx, from, err)
+	}
+	traceBridge(ctx, "cancel")
 	if err := h.Bridge.Cancel(ctx, h.Store.OAuthOwnerKey(from), provider); err != nil {
-		if response := h.oauthBudgetResponse(from, err); response != "" {
+		if response := h.oauthBudgetResponse(ctx, from, err); response != "" {
 			return response
 		}
 		return "err bridge"
+	}
+	if err := h.Store.ClearOAuthActivity(from, provider); err != nil {
+		return "err db"
 	}
 	return ""
 }
 
 // Handle — точка входа: query из inline-запроса, from — автор запроса.
 func (h *Handler) Handle(ctx context.Context, from int64, query string) string {
+	fields := strings.Fields(query)
 	if h.limiter.banned(from, h.now()) {
+		traceLimit(ctx, "silent_ban")
+		if len(fields) > 0 && strings.EqualFold(fields[0], "u") {
+			lookupTarget(ctx, from, lookupArgument(fields, from))
+		}
 		return SilentTimeout
 	}
-	fields := strings.Fields(strings.TrimSpace(query))
 	if len(fields) == 0 {
 		// Пустой инлайн-запрос: никаких подсказок в списке, просто пустая выдача.
 		return ""
@@ -528,18 +567,14 @@ func (h *Handler) Handle(ctx context.Context, from int64, query string) string {
 	case "u":
 		// Без id — свой профиль: from уже есть. «u - <nonce>» — то же
 		// самое, но с хвостом против кеша; прочерк не спутать с id.
-		raw := strconv.FormatInt(from, 10)
-		if len(fields) > 1 && fields[1] != "-" {
-			raw = fields[1]
-		}
-		return h.LookupAll(ctx, from, raw)
+		return h.LookupAll(ctx, from, lookupArgument(fields, from))
 	case "d":
 		return h.unlink(ctx, from)
 	case "p":
 		if len(fields) < 2 {
 			return "err prefs"
 		}
-		return h.SetPrefs(from, fields[1])
+		return h.setPrefs(ctx, from, fields[1])
 	default:
 		// Неизвестный запрос — тоже тишина: никаких подсказок в выдаче.
 		return ""
@@ -552,7 +587,7 @@ func (h *Handler) Link(ctx context.Context, from int64) string {
 	lock := h.ownerLock(from)
 	lock.Lock()
 	defer lock.Unlock()
-	if response, ok := h.memoGet(from, "l", ""); ok {
+	if response, ok := h.memoGet(ctx, from, "l", ""); ok {
 		return response
 	}
 	if h.Bridge == nil {
@@ -566,10 +601,11 @@ func (h *Handler) Link(ctx context.Context, from int64) string {
 		return "err already"
 	}
 	if !h.limiter.allowLink(from, h.Now()) {
+		traceLimit(ctx, "link_minute")
 		return h.limited(from, "err ratelimit")
 	}
 	response := h.startOAuthBridge(ctx, from, "github")
-	h.memoPut(from, "l", "", response)
+	h.memoPut(ctx, from, "l", "", response)
 	return response
 }
 
@@ -587,24 +623,26 @@ func (h *Handler) LinkWakatimeOAuth(ctx context.Context, from int64) string {
 	if h.Bridge == nil {
 		return "err disabled"
 	}
-	if response, ok := h.memoGet(from, "w", ""); ok {
+	if response, ok := h.memoGet(ctx, from, "w", ""); ok {
 		return response
 	}
 	if !h.limiter.allowLink(from, h.Now()) {
+		traceLimit(ctx, "link_minute")
 		return h.limited(from, "err ratelimit")
 	}
 	response := h.startOAuthBridge(ctx, from, "wakatime")
-	h.memoPut(from, "w", "", response)
+	h.memoPut(ctx, from, "w", "", response)
 	return response
 }
 
 func (h *Handler) startOAuthBridge(ctx context.Context, from int64, provider string) string {
 	if err := h.reserveOAuthBridge(from); err != nil {
-		return h.oauthBudgetResponse(from, err)
+		return h.oauthBudgetResponse(ctx, from, err)
 	}
+	traceBridge(ctx, "start")
 	authorizationURL, err := h.Bridge.Start(ctx, h.Store.OAuthOwnerKey(from), provider)
 	if err != nil {
-		if response := h.oauthBudgetResponse(from, err); response != "" {
+		if response := h.oauthBudgetResponse(ctx, from, err); response != "" {
 			return response
 		}
 		switch {
@@ -628,13 +666,37 @@ func (h *Handler) startOAuthBridge(ctx context.Context, from int64, provider str
 		}
 		return "err oauth"
 	}
+	// Never hand out a URL unless a later self lookup can resume this flow.
+	if err := h.Store.MarkOAuthActive(from, provider, h.now()); err != nil {
+		return "err db"
+	}
 	h.memo.clear(from)
 	return "auth " + authorizationURL
 }
 
+func lookupArgument(fields []string, from int64) string {
+	if len(fields) > 1 && fields[1] != "-" {
+		return fields[1]
+	}
+	return strconv.FormatInt(from, 10)
+}
+
+func lookupTarget(ctx context.Context, from int64, raw string) (int64, error) {
+	id, err := strconv.ParseInt(strings.TrimPrefix(raw, "@"), 10, 64)
+	switch {
+	case err != nil || id <= 0:
+		traceScope(ctx, "invalid")
+	case id == from:
+		traceScope(ctx, "self")
+	default:
+		traceScope(ctx, "public")
+	}
+	return id, err
+}
+
 // LookupAll — «u [tg_id]»: профиль и результат callback для автора запроса.
 func (h *Handler) LookupAll(ctx context.Context, from int64, raw string) string {
-	id, err := strconv.ParseInt(strings.TrimPrefix(raw, "@"), 10, 64)
+	id, err := lookupTarget(ctx, from, raw)
 	if err != nil {
 		return "err id"
 	}
@@ -644,42 +706,91 @@ func (h *Handler) LookupAll(ctx context.Context, from int64, raw string) string 
 	}
 	self := from == id
 	if self {
-		lock := h.ownerLock(from)
-		lock.Lock()
-		defer lock.Unlock()
 		if !h.limiter.allowSelfLookup(from, h.Now()) {
+			traceLimit(ctx, "self_minute")
 			return h.limited(from, "err ratelimit")
 		}
-	} else if !h.limiter.allowLookup(from, id, h.Now()) {
-		// Чужой профиль маскируем под none, чтобы не подсвечивать лимит скрейперам.
+		return h.lookupSelf(ctx, from)
+	}
+	if !h.limiter.allowLookup(ctx, from, id, h.Now()) {
 		if h.limiter.violation(from, h.now()) {
 			return SilentTimeout
 		}
 		return "none"
 	}
-	if !self {
-		if response, ok := h.public.get(id, h.now()); ok {
-			return response
-		}
+	if response, ok := h.public.get(id, h.now()); ok {
+		return response
 	}
-	var user store.User
-	if self {
-		user, err = h.Store.Get(id)
-	} else {
-		user, err = h.Store.GetPublic(id)
-	}
-	if self && h.Bridge != nil {
-		answer, completed, handled := h.advanceOAuthBridge(ctx, from)
-		if handled && !completed {
-			return answer
-		}
-		if completed {
-			user, err = h.Store.Get(id)
-		}
-	}
+	user, err := h.Store.GetPublic(id)
 	if err != nil {
 		return "none"
 	}
+	response := profileInfo(user)
+	h.public.put(id, response, h.now())
+	return response
+}
+
+type selfLookup struct {
+	done     chan struct{}
+	response string
+	limit    string
+}
+
+// Only overlapping reads share work. Never cache a pending result across polls.
+func (h *Handler) lookupSelf(ctx context.Context, from int64) string {
+	call := &selfLookup{done: make(chan struct{}), response: "err bridge"}
+	if existing, loaded := h.lookups.LoadOrStore(from, call); loaded {
+		traceCoalesced(ctx)
+		pending := existing.(*selfLookup)
+		select {
+		case <-pending.done:
+			traceLimit(ctx, pending.limit)
+			return pending.response
+		case <-ctx.Done():
+			return "err bridge"
+		}
+	}
+	lock := h.ownerLock(from)
+	lock.Lock()
+	defer lock.Unlock()
+	defer func() {
+		if t := requestTrace(ctx); t != nil {
+			call.limit = t.Limit
+		}
+		h.lookups.Delete(from)
+		close(call.done)
+	}()
+	call.response = h.readSelf(ctx, from)
+	return call.response
+}
+
+func (h *Handler) readSelf(ctx context.Context, from int64) string {
+	if ctx.Err() != nil {
+		return "err bridge"
+	}
+	if h.Bridge != nil {
+		active, err := h.Store.OAuthActive(from, "", h.now())
+		if err != nil {
+			return "err db"
+		}
+		if active {
+			answer, completed, handled := h.advanceOAuthBridge(ctx, from)
+			if handled && !completed {
+				return answer
+			}
+		}
+	}
+	user, err := h.Store.Get(from)
+	if errors.Is(err, store.ErrNotFound) {
+		return "none"
+	}
+	if err != nil {
+		return "err db"
+	}
+	return profileInfo(user)
+}
+
+func profileInfo(user store.User) string {
 	login, waka, prefs := "", "", ""
 	if user.Verified() && user.Login != "" {
 		login = user.Login
@@ -690,21 +801,18 @@ func (h *Handler) LookupAll(ctx context.Context, from int64, raw string) string 
 	if user.Prefs != "" {
 		prefs = user.Prefs
 	}
-	response := formatInfo(login, waka, prefs)
-	if !self {
-		h.public.put(id, response, h.now())
-	}
-	return response
+	return formatInfo(login, waka, prefs)
 }
 
 func (h *Handler) advanceOAuthBridge(ctx context.Context, from int64) (answer string, completed, handled bool) {
 	if err := h.reserveOAuthBridge(from); err != nil {
-		return h.oauthBudgetResponse(from, err), false, true
+		return h.oauthBudgetResponse(ctx, from, err), false, true
 	}
 	ownerKey := h.Store.OAuthOwnerKey(from)
+	traceBridge(ctx, "result")
 	result, err := h.Bridge.Result(ctx, ownerKey)
 	if err != nil {
-		if response := h.oauthBudgetResponse(from, err); response != "" {
+		if response := h.oauthBudgetResponse(ctx, from, err); response != "" {
 			return response, false, true
 		}
 		if h.Log != nil {
@@ -714,12 +822,16 @@ func (h *Handler) advanceOAuthBridge(ctx context.Context, from int64) (answer st
 	}
 	switch result.Status {
 	case "idle":
+		if err := h.Store.ClearOAuthActivity(from, ""); err != nil {
+			return "err db", false, true
+		}
+		h.memo.clear(from)
 		return "", false, false
 	case "pending":
 		return "pending", false, true
 	case "error":
 		h.memo.clear(from)
-		if response := h.oauthBudgetResponse(from, h.acknowledgeOAuthBridge(ctx, from, result.FlowID)); response != "" {
+		if response := h.oauthBudgetResponse(ctx, from, h.acknowledgeOAuthBridge(ctx, from, result.FlowID)); response != "" {
 			return response, false, true
 		}
 		switch result.Error {
@@ -741,7 +853,7 @@ func (h *Handler) advanceOAuthBridge(ctx context.Context, from int64) (answer st
 		case "github":
 			login := result.Identity
 			if !loginRe.MatchString(login) {
-				if response := h.oauthBudgetResponse(from, h.acknowledgeOAuthBridge(ctx, from, result.FlowID)); response != "" {
+				if response := h.oauthBudgetResponse(ctx, from, h.acknowledgeOAuthBridge(ctx, from, result.FlowID)); response != "" {
 					return response, false, true
 				}
 				return "err github", false, true
@@ -752,7 +864,7 @@ func (h *Handler) advanceOAuthBridge(ctx context.Context, from int64) (answer st
 		case "wakatime":
 			id := result.Identity
 			if !wakaUUIDRe.MatchString(id) {
-				if response := h.oauthBudgetResponse(from, h.acknowledgeOAuthBridge(ctx, from, result.FlowID)); response != "" {
+				if response := h.oauthBudgetResponse(ctx, from, h.acknowledgeOAuthBridge(ctx, from, result.FlowID)); response != "" {
 					return response, false, true
 				}
 				return "err wakatime", false, true
@@ -761,7 +873,7 @@ func (h *Handler) advanceOAuthBridge(ctx context.Context, from int64) (answer st
 				return "err db", false, true
 			}
 		default:
-			if response := h.oauthBudgetResponse(from, h.acknowledgeOAuthBridge(ctx, from, result.FlowID)); response != "" {
+			if response := h.oauthBudgetResponse(ctx, from, h.acknowledgeOAuthBridge(ctx, from, result.FlowID)); response != "" {
 				return response, false, true
 			}
 			return "err oauth", false, true
@@ -771,7 +883,7 @@ func (h *Handler) advanceOAuthBridge(ctx context.Context, from int64) (answer st
 		if err := h.acknowledgeOAuthBridge(ctx, from, result.FlowID); err != nil {
 			// The identity is already persisted. Do not discard it or acknowledge
 			// without a reservation; retrying the matching completion is safe.
-			if response := h.oauthBudgetResponse(from, err); response != "" {
+			if response := h.oauthBudgetResponse(ctx, from, err); response != "" {
 				return response, false, true
 			}
 			if h.Log != nil {
@@ -812,7 +924,7 @@ func (h *Handler) cancelLink(ctx context.Context, from int64, provider string) s
 	if h.Bridge == nil {
 		return "err disabled"
 	}
-	if response, ok := h.memoGet(from, "cancel", provider); ok {
+	if response, ok := h.memoGet(ctx, from, "cancel", provider); ok {
 		return response
 	}
 	user, err := h.Store.Get(from)
@@ -829,7 +941,7 @@ func (h *Handler) cancelLink(ctx context.Context, from int64, provider string) s
 		return response
 	}
 	h.memo.clear(from)
-	h.memoPut(from, "cancel", provider, "cancelled")
+	h.memoPut(ctx, from, "cancel", provider, "cancelled")
 	return "cancelled"
 }
 
@@ -842,7 +954,7 @@ func (h *Handler) unlink(ctx context.Context, from int64) string {
 	lock := h.ownerLock(from)
 	lock.Lock()
 	defer lock.Unlock()
-	if response, ok := h.memoGet(from, "d", ""); ok {
+	if response, ok := h.memoGet(ctx, from, "d", ""); ok {
 		return response
 	}
 	current, err := h.Store.Get(from)
@@ -854,13 +966,14 @@ func (h *Handler) unlink(ctx context.Context, from int64) string {
 			h.memo.clear(from)
 		}
 		response := "err none"
-		h.memoPut(from, "d", "", response)
+		h.memoPut(ctx, from, "d", "", response)
 		return response
 	}
 	if err != nil {
 		return "err db"
 	}
 	if !h.limiter.allowLink(from, h.Now()) {
+		traceLimit(ctx, "link_minute")
 		return h.limited(from, "err ratelimit")
 	}
 	if h.Bridge != nil {
@@ -871,14 +984,14 @@ func (h *Handler) unlink(ctx context.Context, from int64) string {
 	if err := h.Store.UnlinkGitHub(from); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			response := "err none"
-			h.memoPut(from, "d", "", response)
+			h.memoPut(ctx, from, "d", "", response)
 			return response
 		}
 		return "err none"
 	}
 	h.memo.clear(from)
 	h.public.clear(from)
-	h.memoPut(from, "d", "", "deleted")
+	h.memoPut(ctx, from, "d", "", "deleted")
 	return "deleted"
 }
 
@@ -891,7 +1004,7 @@ func (h *Handler) unlinkWakatime(ctx context.Context, from int64) string {
 	lock := h.ownerLock(from)
 	lock.Lock()
 	defer lock.Unlock()
-	if response, ok := h.memoGet(from, "dw", ""); ok {
+	if response, ok := h.memoGet(ctx, from, "dw", ""); ok {
 		return response
 	}
 	current, err := h.Store.Get(from)
@@ -903,13 +1016,14 @@ func (h *Handler) unlinkWakatime(ctx context.Context, from int64) string {
 			h.memo.clear(from)
 		}
 		response := "err none"
-		h.memoPut(from, "dw", "", response)
+		h.memoPut(ctx, from, "dw", "", response)
 		return response
 	}
 	if err != nil {
 		return "err db"
 	}
 	if !h.limiter.allowLink(from, h.Now()) {
+		traceLimit(ctx, "link_minute")
 		return h.limited(from, "err ratelimit")
 	}
 	if h.Bridge != nil {
@@ -922,7 +1036,7 @@ func (h *Handler) unlinkWakatime(ctx context.Context, from int64) string {
 	}
 	h.memo.clear(from)
 	h.public.clear(from)
-	h.memoPut(from, "dw", "", "deleted")
+	h.memoPut(ctx, from, "dw", "", "deleted")
 	return "deleted"
 }
 
@@ -979,20 +1093,25 @@ func normalizePrefs(raw string) (string, bool) {
 // Store.SetPrefs("") чистит prefs_enc и удаляет запись, если кроме prefs
 // в ней ничего нет.
 func (h *Handler) SetPrefs(from int64, raw string) string {
+	return h.setPrefs(context.Background(), from, raw)
+}
+
+func (h *Handler) setPrefs(ctx context.Context, from int64, raw string) string {
 	if from <= 0 {
 		return "err id"
 	}
 	if strings.TrimSpace(raw) == "-" {
-		if response, ok := h.memoGet(from, "p", "-"); ok {
+		if response, ok := h.memoGet(ctx, from, "p", "-"); ok {
 			return response
 		}
 		current, err := h.Store.Get(from)
 		if errors.Is(err, store.ErrNotFound) || (err == nil && current.Prefs == "") {
 			response := "prefs -"
-			h.memoPut(from, "p", "-", response)
+			h.memoPut(ctx, from, "p", "-", response)
 			return response
 		}
 		if !h.limiter.allowLink(from, h.Now()) {
+			traceLimit(ctx, "link_minute")
 			return "err ratelimit"
 		}
 		if err := h.Store.SetPrefs(from, ""); err != nil {
@@ -1001,23 +1120,24 @@ func (h *Handler) SetPrefs(from int64, raw string) string {
 		h.memo.clear(from)
 		h.public.clear(from)
 		response := "prefs -"
-		h.memoPut(from, "p", "-", response)
+		h.memoPut(ctx, from, "p", "-", response)
 		return response
 	}
 	canonical, ok := normalizePrefs(raw)
 	if !ok {
 		return "err prefs"
 	}
-	if response, ok := h.memoGet(from, "p", canonical); ok {
+	if response, ok := h.memoGet(ctx, from, "p", canonical); ok {
 		return response
 	}
 	current, err := h.Store.Get(from)
 	if err == nil && current.Prefs == canonical {
 		response := "prefs " + canonical
-		h.memoPut(from, "p", canonical, response)
+		h.memoPut(ctx, from, "p", canonical, response)
 		return response
 	}
 	if !h.limiter.allowLink(from, h.Now()) {
+		traceLimit(ctx, "link_minute")
 		return h.limited(from, "err ratelimit")
 	}
 	if err := h.Store.SetPrefs(from, canonical); err != nil {
@@ -1026,6 +1146,6 @@ func (h *Handler) SetPrefs(from int64, raw string) string {
 	h.memo.clear(from)
 	h.public.clear(from)
 	response := "prefs " + canonical
-	h.memoPut(from, "p", canonical, response)
+	h.memoPut(ctx, from, "p", canonical, response)
 	return response
 }

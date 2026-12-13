@@ -34,11 +34,26 @@ type queryHandler interface {
 
 // Bot — только инлайн-режим: ответ на запрос, без чатов и команд.
 type Bot struct {
-	api      *telego.Bot
-	h        queryHandler
-	log      *slog.Logger
-	scrubber *strings.Replacer
-	stats    *stats.Collector
+	api           *telego.Bot
+	h             queryHandler
+	log           *slog.Logger
+	scrubber      *strings.Replacer
+	stats         *stats.Collector
+	actorMu       sync.Mutex
+	actorIDs      map[int64]actorLease
+	freeActorIDs  []int64
+	freeActorHead int
+	nextActor     int64
+}
+
+const (
+	maxActorAliases  = 16384
+	actorIdleTimeout = 30 * time.Minute
+)
+
+type actorLease struct {
+	alias    int64
+	lastSeen time.Time
 }
 
 type slogTelegoLogger struct {
@@ -46,9 +61,8 @@ type slogTelegoLogger struct {
 	scrubber *strings.Replacer
 }
 
-func (l slogTelegoLogger) Debugf(format string, args ...any) {
-	l.log.Debug(l.scrubber.Replace(fmt.Sprintf(format, args...)))
-}
+// Telego передаёт сюда полные ответы getUpdates с ID и текстами запросов.
+func (slogTelegoLogger) Debugf(string, ...any) {}
 
 func (l slogTelegoLogger) Errorf(format string, args ...any) {
 	l.log.Error(l.scrubber.Replace(fmt.Sprintf(format, args...)))
@@ -87,6 +101,52 @@ func New(cfg *config.Config, h queryHandler, log *slog.Logger, extraOpts ...tele
 		return nil, err
 	}
 	return &Bot{api: api, h: h, log: log, scrubber: scrubber, stats: stats.New()}, nil
+}
+
+func (b *Bot) actorAttr(from int64) slog.Attr {
+	return b.actorAttrAt(from, time.Now())
+}
+
+func (b *Bot) actorAttrAt(from int64, now time.Time) slog.Attr {
+	b.actorMu.Lock()
+	defer b.actorMu.Unlock()
+	if b.actorIDs == nil {
+		b.actorIDs = make(map[int64]actorLease)
+	}
+	if lease, ok := b.actorIDs[from]; ok && now.Sub(lease.lastSeen) < actorIdleTimeout {
+		lease.lastSeen = now
+		b.actorIDs[from] = lease
+		return slog.Int64("actor", lease.alias)
+	}
+	for userID, lease := range b.actorIDs {
+		if now.Sub(lease.lastSeen) >= actorIdleTimeout {
+			delete(b.actorIDs, userID)
+			b.freeActorIDs = append(b.freeActorIDs, lease.alias)
+		}
+	}
+	if len(b.actorIDs) >= maxActorAliases {
+		return slog.Attr{}
+	}
+	if _, ok := b.actorIDs[from]; ok {
+		delete(b.actorIDs, from)
+	}
+	alias := b.allocateActorID()
+	b.actorIDs[from] = actorLease{alias: alias, lastSeen: now}
+	return slog.Int64("actor", alias)
+}
+
+func (b *Bot) allocateActorID() int64 {
+	if b.freeActorHead < len(b.freeActorIDs) {
+		alias := b.freeActorIDs[b.freeActorHead]
+		b.freeActorHead++
+		if b.freeActorHead >= 1024 && b.freeActorHead*2 >= len(b.freeActorIDs) {
+			b.freeActorIDs = append([]int64(nil), b.freeActorIDs[b.freeActorHead:]...)
+			b.freeActorHead = 0
+		}
+		return alias
+	}
+	b.nextActor++
+	return b.nextActor
 }
 
 func (b *Bot) TakeStats() []stats.Row {
@@ -206,17 +266,24 @@ func isExpiredQueryErr(err error) bool {
 func (b *Bot) answer(ctx context.Context, q *telego.InlineQuery) {
 	started := time.Now()
 	cmd := commandTag(q.Query)
-	text := b.h.Handle(ctx, q.From.ID, q.Query)
+	handleCtx, trace := inline.WithTrace(ctx)
+	text := b.h.Handle(handleCtx, q.From.ID, q.Query)
 	ms := time.Since(started).Milliseconds()
+	outcome := answerOutcome(text)
+	b.stats.Observe(cmd, outcome, ms)
+	for _, operation := range trace.Bridge {
+		b.stats.Observe("bridge", operation, 0)
+	}
+	b.log.LogAttrs(ctx, slog.LevelInfo, "inline",
+		slog.String("cmd", cmd), slog.String("outcome", outcome), slog.Int64("ms", ms),
+		b.actorAttr(q.From.ID), slog.String("scope", trace.Scope), slog.String("limit", trace.Limit),
+		slog.Int("bridge", len(trace.Bridge)), slog.Bool("coalesced", trace.Coalesced))
+
 	if text == inline.SilentTimeout {
-		b.stats.Observe(cmd, "silent_timeout", ms)
-		b.log.Info("inline", "cmd", cmd, "outcome", "silent_timeout", "ms", ms)
 		return
 	}
 	if text == "" {
-		b.stats.Observe(cmd, "empty", ms)
 		// Пустое поле: отвечаем пустой выдачей, без карточки-подсказки.
-		b.log.Info("inline", "cmd", cmd, "outcome", "empty", "ms", ms)
 		if err := b.api.AnswerInlineQuery(ctx, &telego.AnswerInlineQueryParams{
 			InlineQueryID: q.ID,
 			CacheTime:     0,
@@ -227,10 +294,6 @@ func (b *Bot) answer(ctx context.Context, q *telego.InlineQuery) {
 		}
 		return
 	}
-	outcome := answerOutcome(text)
-	b.stats.Observe(cmd, outcome, ms)
-	b.log.Info("inline", "cmd", cmd, "outcome", outcome, "ms", ms)
-
 	params := &telego.AnswerInlineQueryParams{
 		InlineQueryID: q.ID,
 		CacheTime:     0,
@@ -263,6 +326,9 @@ func commandTag(query string) string {
 }
 
 func answerOutcome(text string) string {
+	if text == inline.SilentTimeout {
+		return "silent_timeout"
+	}
 	fields := strings.Fields(text)
 	if len(fields) == 0 {
 		return "empty"

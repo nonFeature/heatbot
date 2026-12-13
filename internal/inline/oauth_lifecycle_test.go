@@ -44,6 +44,7 @@ func TestCancelFailureCanBeRetriedWithoutTouchingOtherProvider(t *testing.T) {
 	ctx := context.Background()
 	bridge := &sessionOAuthBridge{current: OAuthResult{Status: "pending", Provider: "wakatime"}}
 	h := newOAuthHandler(t, bridge)
+	markTestFlow(t, h, "wakatime")
 	if got := h.Handle(ctx, 1001, "c"); got != "cancelled" || bridge.current.Status != "pending" {
 		t.Fatalf("unrelated cancellation = %q, session = %+v", got, bridge.current)
 	}
@@ -55,7 +56,7 @@ func TestCancelFailureCanBeRetriedWithoutTouchingOtherProvider(t *testing.T) {
 	if got := h.Handle(ctx, 1001, "cw"); got != "cancelled" || bridge.current.Status != "idle" {
 		t.Fatalf("retry = %q, session = %+v", got, bridge.current)
 	}
-	if got := h.Handle(ctx, 1001, "cw"); got != "cancelled" || len(bridge.cancels) != 3 {
+	if got := h.Handle(ctx, 1001, "cw"); got != "cancelled" || len(bridge.cancels) != 2 {
 		t.Fatalf("duplicate cancellation = %q, calls = %v", got, bridge.cancels)
 	}
 }
@@ -85,6 +86,7 @@ func TestUnlinkAfterNewStartDoesNotReusePreviousUnlinkMemo(t *testing.T) {
 		t.Run(provider, func(t *testing.T) {
 			bridge := &sessionOAuthBridge{}
 			h := newOAuthHandler(t, bridge)
+			markTestFlow(t, h, provider)
 			command, unlink := "l", "d"
 			if provider == "wakatime" {
 				command, unlink = "w", "dw"
@@ -111,6 +113,7 @@ func TestUnlinkCancelsProviderEvenWithoutLocalBinding(t *testing.T) {
 		t.Run(provider, func(t *testing.T) {
 			bridge := &sessionOAuthBridge{current: OAuthResult{Status: "pending", Provider: provider}}
 			h := newOAuthHandler(t, bridge)
+			markTestFlow(t, h, provider)
 			if err := h.Store.SetPrefs(1001, "hide=1"); err != nil {
 				t.Fatal(err)
 			}
@@ -139,6 +142,7 @@ func TestUnlinkCancelFailureKeepsBinding(t *testing.T) {
 		t.Run(provider, func(t *testing.T) {
 			bridge := &sessionOAuthBridge{cancelErr: errors.New("cancellation unavailable")}
 			h := newOAuthHandler(t, bridge)
+			markTestFlow(t, h, provider)
 			if err := h.Store.ActivateOAuth(1001, "octocat"); err != nil {
 				t.Fatal(err)
 			}

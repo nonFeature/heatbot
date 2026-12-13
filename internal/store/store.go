@@ -270,7 +270,10 @@ CREATE TABLE IF NOT EXISTS oauth_bridge_budgets (
   latest_request INTEGER NOT NULL,
   request_times  TEXT    NOT NULL
 );`)
-	return err
+	if err != nil {
+		return err
+	}
+	return s.initOAuthActivity()
 }
 
 // Get — запись по Telegram ID.

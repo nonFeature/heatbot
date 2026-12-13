@@ -124,6 +124,7 @@ func TestConcurrentSelfLookupsCannotPollBeforeAcknowledgement(t *testing.T) {
 		<-release
 	}
 	h := newOAuthHandler(t, bridge)
+	markTestFlow(t, h, "github")
 	first, second := make(chan string, 1), make(chan string, 1)
 	go func() { first <- h.LookupAll(context.Background(), 1001, "1001") }()
 	waitOAuthHook(t, entered)
@@ -169,6 +170,7 @@ func TestConcurrentUnlinkCannotBeUndoneByCapturedCompletion(t *testing.T) {
 				},
 			}
 			h := newOAuthHandler(t, bridge)
+			markTestFlow(t, h, provider)
 			if provider == "github" {
 				if err := h.Store.ActivateOAuth(1001, identity); err != nil {
 					t.Fatal(err)
@@ -205,8 +207,8 @@ func TestConcurrentUnlinkCannotBeUndoneByCapturedCompletion(t *testing.T) {
 			}
 			bridge.mu.Lock()
 			defer bridge.mu.Unlock()
-			if len(bridge.cancels) != 1 || bridge.cancels[0] != provider {
-				t.Fatalf("unlink cancellations = %v, want only %s", bridge.cancels, provider)
+			if bridge.ackCalls != 1 || len(bridge.cancels) != 0 || bridge.current.Status != "idle" {
+				t.Fatalf("already acknowledged flow: acks=%d cancellations=%v", bridge.ackCalls, bridge.cancels)
 			}
 		})
 	}
@@ -224,11 +226,15 @@ func TestAckFailureThenUnlinkCannotRestoreCompletion(t *testing.T) {
 				ackErr:  errors.New("ack unavailable"),
 			}
 			h := newOAuthHandler(t, bridge)
+			markTestFlow(t, h, provider)
 			if got := h.Handle(context.Background(), 1001, "u"); !strings.HasPrefix(got, "info ") {
 				t.Fatalf("first completion = %q", got)
 			}
 			if got := h.Handle(context.Background(), 1001, command); got != "deleted" {
 				t.Fatalf("unlink = %q", got)
+			}
+			if len(bridge.cancels) != 1 || bridge.cancels[0] != provider {
+				t.Fatal("missing cancellation after failed ack")
 			}
 			if got := h.Handle(context.Background(), 1001, "u"); got != "none" {
 				t.Fatalf("old completion restored link after failed ack and unlink: %q", got)
@@ -252,6 +258,7 @@ func TestBridgeStartWaitsForOwnerResult(t *testing.T) {
 				beforeStart: func() { started <- struct{}{} },
 			}
 			h := newOAuthHandler(t, bridge)
+			markTestFlow(t, h, provider)
 			polled, linked := make(chan string, 1), make(chan string, 1)
 			go func() { polled <- h.LookupAll(context.Background(), 1001, "1001") }()
 			waitOAuthHook(t, entered)

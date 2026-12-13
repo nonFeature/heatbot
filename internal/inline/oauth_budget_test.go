@@ -41,7 +41,8 @@ func TestOAuthBridgeDailyBudgetBlocksEveryOutboundOperation(t *testing.T) {
 	for _, query := range []string{"l", "w", "u", "d", "dw", "c", "cw"} {
 		for _, bound := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/bound=%v", query, bound), func(t *testing.T) {
-				h, requests := newHTTPBudgetHandler(t, `{"status":"idle"}`)
+				h, requests := newHTTPBudgetHandler(t, `{"status":"pending"}`)
+				markTestFlow(t, h, "")
 				h.limiter.limits.OAuthBridgePerDay = 1
 				if bound {
 					// Bind only for cancellation variants; starts must reach their guard.
@@ -86,6 +87,7 @@ func TestOAuthBridgeAcknowledgementsShareBudgetAcrossTerminalVariants(t *testing
 				payload += fmt.Sprintf(`"identity":%q}`, variant.identity)
 			}
 			h, requests := newHTTPBudgetHandler(t, payload)
+			markTestFlow(t, h, variant.provider)
 			h.limiter.limits.OAuthBridgePerDay = 1
 			if got := h.Handle(context.Background(), 1001, "u"); got != "err ratelimit" {
 				t.Fatalf("ack without budget = %q, want err ratelimit", got)
@@ -143,6 +145,7 @@ func TestOAuthBridgeWorkerRateLimitInlineMapping(t *testing.T) {
 			}))
 			defer server.Close()
 			h := newOAuthHandler(t, oauthbridge.New(server.URL, "bridge-secret"))
+			markTestFlow(t, h, "")
 			if got := h.Handle(context.Background(), 1001, query); got != "err ratelimit" {
 				t.Fatalf("Worker 429 on %s = %q", query, got)
 			}
@@ -169,6 +172,7 @@ func TestOAuthBridgeWorkerRateLimitDuringAckPreservesCompletedBinding(t *testing
 	defer server.Close()
 
 	h := newOAuthHandler(t, oauthbridge.New(server.URL, "bridge-secret"))
+	markTestFlow(t, h, "github")
 	h.limiter.limits.OAuthBridgePerDay = 2
 	if got := h.Handle(context.Background(), 1001, "u"); got != "err ratelimit" {
 		t.Fatalf("429 acknowledgement response = %q, want err ratelimit", got)
@@ -185,11 +189,15 @@ func TestOAuthBridgeWorkerRateLimitDuringAckPreservesCompletedBinding(t *testing
 func TestOAuthBridgeAckBudgetRetryPreservesCompletedBinding(t *testing.T) {
 	bridge := &sessionOAuthBridge{current: OAuthResult{Status: "complete", Provider: "github", Identity: "octocat", FlowID: bridgeFlowID}}
 	h := newOAuthHandler(t, bridge)
-	h.limiter.limits.OAuthBridgePerDay = 2
+	h.limiter.limits.OAuthBridgePerDay = 3
 	now := time.Unix(1_800_000_000, 0)
 	h.Now = func() time.Time { return now }
-	if ok, err := h.Store.ReserveOAuthBridgeRequest(1001, 2, now); err != nil || !ok {
-		t.Fatalf("seed reservation: %v, %v", ok, err)
+	markTestFlow(t, h, "github")
+	// Two old reservations expire while the Worker still retains the result.
+	for range 2 {
+		if ok, err := h.Store.ReserveOAuthBridgeRequest(1001, 3, now.Add(-24*time.Hour+time.Minute)); err != nil || !ok {
+			t.Fatalf("seed reservation: %v, %v", ok, err)
+		}
 	}
 	if got := h.Handle(context.Background(), 1001, "u"); got != "err ratelimit" {
 		t.Fatalf("blocked ack = %q", got)
@@ -200,7 +208,7 @@ func TestOAuthBridgeAckBudgetRetryPreservesCompletedBinding(t *testing.T) {
 	if user, err := h.Store.Get(1001); err != nil || user.Login != "octocat" {
 		t.Fatalf("completed data not saved: %+v, %v", user, err)
 	}
-	now = now.Add(24 * time.Hour)
+	now = now.Add(time.Minute)
 	if got := h.Handle(context.Background(), 1001, "u"); !strings.Contains(got, "gh=octocat") {
 		t.Fatalf("retried completion = %q", got)
 	}

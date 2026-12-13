@@ -411,9 +411,9 @@ func TestMemoCleanupRemovesExpiredEntries(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	var mutations mutationMemo
 	var public publicMemo
-	mutations.put(mutationMemoKey{from: 1, op: "p", arg: "a"}, "old", now.Add(-mutationMemoTTL-time.Second))
+	mutations.put(context.Background(), mutationMemoKey{from: 1, op: "p", arg: "a"}, "old", now.Add(-mutationMemoTTL-time.Second))
 	public.put(1, "old", now.Add(-publicMemoTTL-time.Second))
-	mutations.put(mutationMemoKey{from: 2, op: "p", arg: "b"}, "new", now)
+	mutations.put(context.Background(), mutationMemoKey{from: 2, op: "p", arg: "b"}, "new", now)
 	public.put(2, "new", now)
 
 	mutations.cleanup(now)
@@ -424,7 +424,7 @@ func TestMemoCleanupRemovesExpiredEntries(t *testing.T) {
 	if _, ok := public.items[1]; ok {
 		t.Fatal("expired public entry survived cleanup")
 	}
-	if _, ok := mutations.get(mutationMemoKey{from: 2, op: "p", arg: "b"}, now); !ok {
+	if _, ok := mutations.get(context.Background(), mutationMemoKey{from: 2, op: "p", arg: "b"}, now); !ok {
 		t.Fatal("live mutation entry was removed")
 	}
 	if _, ok := public.get(2, now); !ok {
@@ -468,8 +468,8 @@ func TestHandlerCleanupCachesDropsStaleEntries(t *testing.T) {
 	h := New(nil, RateConfig{OAuthBridgePerDay: 240, SilentBanAfter: 2, SilentBanWindowSec: 60, SilentBanSec: 300})
 	oldKey := mutationMemoKey{from: 1, op: "l"}
 	liveKey := mutationMemoKey{from: 2, op: "l"}
-	h.memo.put(oldKey, "auth old", now.Add(-mutationMemoTTL))
-	h.memo.put(liveKey, "auth live", now)
+	h.memo.put(context.Background(), oldKey, "auth old", now.Add(-mutationMemoTTL))
+	h.memo.put(context.Background(), liveKey, "auth live", now)
 	h.public.put(1, "old", now.Add(-publicMemoTTL))
 	h.public.put(2, "live", now)
 	h.limiter.users = map[int64]*userRate{
@@ -530,7 +530,7 @@ func TestMemoMapsStayBounded(t *testing.T) {
 
 	for i := 0; i <= limit; i++ {
 		entryNow := now.Add(time.Duration(i) * time.Nanosecond)
-		mutations.put(mutationMemoKey{from: int64(i), op: "p", arg: fmt.Sprint(i)}, "prefs", entryNow)
+		mutations.put(context.Background(), mutationMemoKey{from: int64(i), op: "p", arg: fmt.Sprint(i)}, "prefs", entryNow)
 		public.put(int64(i), "info gh=user", entryNow)
 	}
 
@@ -540,7 +540,7 @@ func TestMemoMapsStayBounded(t *testing.T) {
 	if got := len(public.items); got > limit {
 		t.Fatalf("public memo grew to %d entries, limit %d", got, limit)
 	}
-	if got, ok := mutations.get(mutationMemoKey{from: limit, op: "p", arg: fmt.Sprint(limit)}, now); !ok || got != "prefs" {
+	if got, ok := mutations.get(context.Background(), mutationMemoKey{from: limit, op: "p", arg: fmt.Sprint(limit)}, now); !ok || got != "prefs" {
 		t.Fatalf("latest mutation entry = %q, %v; want prefs, hit", got, ok)
 	}
 	if got, ok := public.get(limit, now); !ok || got != "info gh=user" {
@@ -559,17 +559,17 @@ func TestMemoRefreshAtCapacityDoesNotEvictAnotherEntry(t *testing.T) {
 	var mutations mutationMemo
 	var public publicMemo
 	for id := int64(0); id < maxMemoEntries; id++ {
-		mutations.put(mutationMemoKey{from: id, op: "l"}, "old", now)
+		mutations.put(context.Background(), mutationMemoKey{from: id, op: "l"}, "old", now)
 		public.put(id, "old", now)
 	}
-	mutations.put(mutationMemoKey{from: 0, op: "l"}, "refreshed", now.Add(time.Second))
+	mutations.put(context.Background(), mutationMemoKey{from: 0, op: "l"}, "refreshed", now.Add(time.Second))
 	public.put(0, "refreshed", now.Add(time.Second))
 	if len(mutations.items) != maxMemoEntries || len(public.items) != maxMemoEntries {
 		t.Fatal("refreshing an existing entry evicted an unrelated entry")
 	}
-	mutations.put(mutationMemoKey{from: maxMemoEntries, op: "l"}, "new", now.Add(time.Second))
+	mutations.put(context.Background(), mutationMemoKey{from: maxMemoEntries, op: "l"}, "new", now.Add(time.Second))
 	public.put(maxMemoEntries, "new", now.Add(time.Second))
-	if got, _ := mutations.get(mutationMemoKey{from: 0, op: "l"}, now.Add(time.Second)); got != "refreshed" {
+	if got, _ := mutations.get(context.Background(), mutationMemoKey{from: 0, op: "l"}, now.Add(time.Second)); got != "refreshed" {
 		t.Fatal("refreshed mutation entry was evicted before an older entry")
 	}
 	if got, _ := public.get(0, now.Add(time.Second)); got != "refreshed" {
@@ -588,9 +588,9 @@ func TestCleanupCachesConcurrentWithRequests(t *testing.T) {
 			for i := 0; i < 200; i++ {
 				id := int64(worker*200 + i)
 				key := mutationMemoKey{from: id, op: "p"}
-				h.memo.put(key, "prefs", now)
+				h.memo.put(context.Background(), key, "prefs", now)
 				h.public.put(id, "info", now)
-				h.memo.get(key, now)
+				h.memo.get(context.Background(), key, now)
 				h.public.get(id, now)
 				h.limiter.allowSelfLookup(id, now)
 				h.limiter.violation(id, now)
